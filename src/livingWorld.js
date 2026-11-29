@@ -1,4 +1,4 @@
-import { KEYS, MAX_QUEUE, MAX_RUMORS, MAX_TERMINAL_LEDGER, MAX_WORLD_TRENDS } from "./constants.js";
+import { KEYS, MAX_INTERACTIONS, MAX_QUEUE, MAX_RUMORS, MAX_TERMINAL_LEDGER, MAX_WORLD_TRENDS } from "./constants.js";
 import { callSubApi, parseJsonRobust } from "./api.js";
 import { buildClockMainDirectives, isDeceased } from "./clocks.js";
 import {
@@ -137,15 +137,19 @@ function buildLeaveSnapshot(card, floorId, storyTime) {
 }
 
 /**
- * Update lastSeenFloor, lastSeenTime, leaveSnapshot, cooldowns, and secretRepeat.
+ * Update lastSeenFloor, lastSeenTime, leaveSnapshot, cooldowns, secretRepeat, and surfaced interactions.
  * MUST ONLY be called from runUpdateTurn (never from read-only handleBeforeGeneration) so rollbacks stay clean.
  */
-export function updatePresenceAndSnapshots(chatState, { inSceneNames = [], floorId = 0, storyTime = "" } = {}) {
+export function updatePresenceAndSnapshots(
+  chatState,
+  { inSceneNames = [], floorId = 0, storyTime = "", skipInteractionIds = [] } = {}
+) {
   const meta = ensureEncounterMeta(chatState);
   const prevInSceneSet = new Set(meta.lastInScene || []);
   const inSceneSet = new Set(inSceneNames);
   const safeFloor = Number.isSafeInteger(Number(floorId)) ? Number(floorId) : 0;
   const curTime = String(storyTime || chatState.storyTime || "").trim();
+  const skipIxSet = new Set(Array.isArray(skipInteractionIds) ? skipInteractionIds : []);
 
   let anyNewArrival = false;
   for (const [name, card] of Object.entries(chatState.npcs || {})) {
@@ -173,6 +177,15 @@ export function updatePresenceAndSnapshots(chatState, { inSceneNames = [], floor
         card.leaveSnapshot = buildLeaveSnapshot(card, safeFloor, curTime);
       }
       delete meta.secretRepeat[name];
+    }
+  }
+  for (const it of chatState.world?.interactions || []) {
+    if (!it || skipIxSet.has(it.id) || !Array.isArray(it.npcs)) continue;
+    if (!Array.isArray(it.surfacedBy)) it.surfacedBy = [];
+    for (const name of it.npcs) {
+      if (inSceneSet.has(name) && !it.surfacedBy.includes(name)) {
+        it.surfacedBy.push(name);
+      }
     }
   }
   if (anyNewArrival) {
@@ -247,10 +260,119 @@ export function buildReunionDeltaSummary(chatState, name, currentFloor = 0) {
   if (rumors.length) {
     lines.push(`听闻风声：${rumors[rumors.length - 1].fact}`);
   }
+  const latestIx = (chatState.world?.interactions || []).find(
+    (it) => it && Array.isArray(it.npcs) && it.npcs.includes(name) && it.summary
+  );
+  if (latestIx) {
+    const others = latestIx.npcs.filter((x) => x !== name);
+    lines.push(
+      `近期幕后[${latestIx.kind || "互动"}]：与${others.join("、")}${latestIx.summary}${latestIx.fallout ? `（${latestIx.fallout}）` : ""}`
+    );
+  } else {
+    const peers = (chatState.world?.ledger?.knows || []).filter(
+      (k) => k && k.npc === name && k.source === "peer" && k.status !== "done" && k.fact
+    );
+    if (peers.length) {
+      lines.push(`近期私下交集：${peers[peers.length - 1].fact}`);
+    }
+  }
 
   const compactBody = lines.slice(0, 4).join("；");
   const compactText = [gapLabel ? `[${gapLabel}]` : "", compactBody].filter(Boolean).join(" ");
   return { hasGap, daysGap, floorsGap, gapLabel, lines, compactText };
+}
+
+export function inferInteractionKind(rawKind = "", summary = "") {
+  const explicit = String(rawKind || "").trim().slice(0, 8);
+  if (explicit) return explicit;
+  const s = String(summary || "");
+  if (/交易|买卖|借钱|讨债|雇佣|换取|酬劳/.test(s)) return "交易";
+  if (/赠|送给|递给|交出|留下|归还/.test(s)) return "赠物";
+  if (/争执|吵|冲突|动手|翻脸|质问|决裂/.test(s)) return "争执";
+  if (/暗算|截胡|下套|陷害|偷|告密|出卖|窃/.test(s)) return "暗算";
+  if (/结盟|联手|合作|共谋|联袂/.test(s)) return "合作";
+  if (/求助|搭救|救下|借宿|帮衬|照应/.test(s)) return "求助";
+  if (/撞破|撞见|目击|发现|偷听到/.test(s)) return "撞破";
+  if (/传信|托人|密信|通气|报信/.test(s)) return "传信";
+  return "互动";
+}
+
+/**
+ * Record an off-stage NPC-to-NPC interaction (0 extra requests) and write participant-only facts to ledger.
+ */
+export function upsertNpcInteraction(
+  chatState,
+  { kind = "", npcs = [], location = "", summary = "", fallout = "", rumor = "", storyTime = "" } = {}
+) {
+  const cleanSummary = String(summary || "").trim();
+  if (!cleanSummary || cleanSummary.length < 4) return null;
+  if (!Array.isArray(chatState.world.interactions)) chatState.world.interactions = [];
+
+  const uniqueNpcs = Array.from(
+    new Set(
+      (Array.isArray(npcs) ? npcs : [])
+        .map((n) => String(n || "").trim())
+        .filter((n) => n && chatState.npcs?.[n] && !isDeceased(chatState, n))
+    )
+  );
+  if (uniqueNpcs.length < 2) return null;
+
+  const sig = [...uniqueNpcs].sort().join("|");
+  const dup = chatState.world.interactions.find(
+    (it) => it && [...(it.npcs || [])].sort().join("|") === sig && it.summary === cleanSummary
+  );
+  if (dup) return dup;
+
+  const loc = String(location || "").trim();
+  const cleanKind = inferInteractionKind(kind, cleanSummary);
+  const cleanFallout = String(fallout || "").trim();
+  const entry = {
+    id: `ix_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+    kind: cleanKind,
+    npcs: uniqueNpcs,
+    location: loc,
+    summary: cleanSummary,
+    fallout: cleanFallout,
+    surfacedBy: [],
+    storyTime: String(storyTime || chatState.storyTime || "").trim(),
+    createdAt: Date.now()
+  };
+  chatState.world.interactions.unshift(entry);
+  if (chatState.world.interactions.length > MAX_INTERACTIONS) {
+    chatState.world.interactions = chatState.world.interactions.slice(0, MAX_INTERACTIONS);
+  }
+
+  for (const name of uniqueNpcs) {
+    const others = uniqueNpcs.filter((x) => x !== name);
+    recordKnows(chatState, {
+      npc: name,
+      fact: `[${loc || "私下"}·${cleanKind}] 与${others.join("、")}：${cleanSummary}${cleanFallout ? `（余波：${cleanFallout}）` : ""}`,
+      source: "peer",
+      storyTime: entry.storyTime
+    });
+  }
+
+  const cleanRumor = String(rumor || "").trim();
+  if (cleanRumor) {
+    pushRumor(chatState, {
+      originNpc: uniqueNpcs[0],
+      location: loc,
+      content: cleanRumor
+    });
+  }
+  return entry;
+}
+
+export function formatRecentInteractions(chatState, limit = 3) {
+  const list = Array.isArray(chatState?.world?.interactions) ? chatState.world.interactions : [];
+  if (!list.length) return "";
+  return list
+    .slice(0, Math.max(1, limit))
+    .map(
+      (it) =>
+        `- [${it.kind || "互动"} · ${(it.npcs || []).join(" × ")}${it.location ? ` @${it.location}` : ""}] ${it.summary}${it.fallout ? ` → 余波：${it.fallout}` : ""}${it.storyTime ? `（${it.storyTime}）` : ""}`
+    )
+    .join("\n");
 }
 
 /**
@@ -427,6 +549,26 @@ export function scoreNpcSceneFit(chatState, name, card, { focusText = "", inScen
     reasons.push(`与在场的${sharedPeer}有关联`);
   }
 
+  let hasDramaticIx = false;
+  let hasTensionIx = false;
+  const recentIx = (chatState?.world?.interactions || [])
+    .slice(0, 8)
+    .find(
+      (it) =>
+        it &&
+        Array.isArray(it.npcs) &&
+        it.npcs.includes(name) &&
+        (inSceneNames || []).some((peer) => peer && peer !== name && it.npcs.includes(peer))
+    );
+  if (recentIx) {
+    const peer = (inSceneNames || []).find((p) => p && p !== name && recentIx.npcs.includes(p));
+    const ixKind = String(recentIx.kind || "互动");
+    hasTensionIx = /^(争执|暗算|撞破|求助|交易)$/.test(ixKind);
+    hasDramaticIx = /^(争执|暗算|撞破)$/.test(ixKind);
+    score += hasTensionIx ? 7 : 4;
+    reasons.unshift(`刚与在场的${peer}有「${ixKind}」交集`);
+  }
+
   if (focusText && cardBlob) {
     const sharedDomain = DOMAIN_KEYWORDS.find((kw) => focusText.includes(kw) && cardBlob.includes(kw));
     if (sharedDomain) {
@@ -446,7 +588,7 @@ export function scoreNpcSceneFit(chatState, name, card, { focusText = "", inScen
     if (!reasons.length) reasons.push("正外出或奔走办事");
   }
 
-  return { score, reasons, cardBlob };
+  return { score, reasons, cardBlob, hasDramaticIx, hasTensionIx };
 }
 
 /**
@@ -481,7 +623,7 @@ export function checkNpcSceneEligibility(chatState, name, card, sceneCtx, { inSc
     );
     const hasInSceneTie = (inSceneNames || []).some((n) => n && n !== name && fit.cardBlob.includes(n));
 
-    if (hasInSceneTie) {
+    if (hasInSceneTie || fit.hasDramaticIx) {
       return {
         eligible: true,
         score: fit.score + 12,
@@ -838,7 +980,13 @@ export function buildMainPromptInjection(chatState, settings, recentText = "", o
     if (onSceneKnows.length) {
       sections.push(
         "【在场 NPC 的信息边界（仅以下为其真实已知，未提及的幕后情报严禁全知）】\n" +
-          onSceneKnows.slice(-8).map((k) => `- ${k.npc}（${k.source === "rumor" ? "听闻" : "亲见"}）：${k.fact}`).join("\n")
+          onSceneKnows
+            .slice(-8)
+            .map((k) => {
+              const srcLabel = k.source === "rumor" ? "听闻" : k.source === "peer" ? "私下交集" : "亲见";
+              return `- ${k.npc}（${srcLabel}）：${k.fact}`;
+            })
+            .join("\n")
       );
     }
 
@@ -923,6 +1071,30 @@ export function buildStagePromptInjection(chatState, settings, context = {}) {
     }
   }
 
+  // 2.5 One-shot Depth=1 aftermath ripple hook for unsurfaced off-stage interactions of in-scene NPCs
+  const interactionRippleLines = [];
+  if (!isContinue && settings.livingWorld?.npcInteractionsEnabled !== false && inScene.length) {
+    const interactions = Array.isArray(chatState.world?.interactions) ? chatState.world.interactions : [];
+    for (const name of inScene) {
+      const card = chatState.npcs?.[name];
+      if (!card || card.tracked === false || isDeceased(chatState, name)) continue;
+      const ix = interactions.find(
+        (it) =>
+          it &&
+          Array.isArray(it.npcs) &&
+          it.npcs.includes(name) &&
+          !(Array.isArray(it.surfacedBy) && it.surfacedBy.includes(name)) &&
+          it.summary
+      );
+      if (!ix) continue;
+      const others = ix.npcs.filter((x) => x !== name);
+      interactionRippleLines.push(
+        `- ${name}（近期与${others.join("、")}发生[${ix.kind || "互动"}]${ix.location ? `@${ix.location}` : ""}）：${ix.summary}${ix.fallout ? `；留下余波：${ix.fallout}` : ""}`
+      );
+      if (interactionRippleLines.length >= 2) break;
+    }
+  }
+
   // 3. At most 1 encounter candidate (paused on OOC or continue generation)
   const encounter =
     !hasOoc && !isContinue
@@ -935,7 +1107,7 @@ export function buildStagePromptInjection(chatState, settings, context = {}) {
         })
       : null;
 
-  if (!returningLines.length && !secretLines.length && !encounter) {
+  if (!returningLines.length && !secretLines.length && !interactionRippleLines.length && !encounter) {
     return "";
   }
 
@@ -956,6 +1128,14 @@ export function buildStagePromptInjection(chatState, settings, context = {}) {
       "【在场 NPC 暗中意图（演员暗剧本·分步演出勿自爆）】\n" +
         "（按「试探/铺垫 → 找空隙落子 → 曝光或收尾」分步推进；若眼下条件不熟则先掩饰、套话或故意藏半截信息，绝不当场无脑摊牌。）\n" +
         secretLines.join("\n")
+    );
+  }
+
+  if (interactionRippleLines.length) {
+    blocks.push(
+      "【在场 NPC 近期场外互动余波（只露痕迹勿机械报幕）】\n" +
+        "（以下为主角不在场时已发生的实事：严禁角色莫名其妙主动复述经过，请自然体现在随身物件变化、伤痕疲态、神色微妙或提及对方时的态度反差中，待主角留意或追问再顺势揭开。）\n" +
+        interactionRippleLines.join("\n")
     );
   }
 

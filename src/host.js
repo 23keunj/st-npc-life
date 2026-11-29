@@ -432,19 +432,20 @@ export function createHostAdapter(overrides = {}) {
       return true;
     },
 
-    async setStageInjection(content, depth = 1) {
+    async setStageInjection(content, depth = 1, role = "system") {
       const st = getST();
       if (!st || typeof st.setExtensionPrompt !== "function") return false;
       const types = st.extension_prompt_types || { IN_CHAT: 1 };
-      const roles = st.extension_prompt_roles || { SYSTEM: 0 };
+      const roles = st.extension_prompt_roles || { SYSTEM: 0, USER: 1 };
       const safeDepth = Number.isFinite(Number(depth)) ? Math.max(0, Math.min(10, Math.round(Number(depth)))) : 1;
+      const targetRole = role === "user" ? (roles.USER ?? 1) : (roles.SYSTEM ?? 0);
       const res = st.setExtensionPrompt(
         KEYS.STAGE_INJECT_ID,
         String(content || ""),
         types.IN_CHAT ?? 1,
         safeDepth,
         false,
-        roles.SYSTEM ?? 0
+        targetRole
       );
       if (res && typeof res.then === "function") await res;
       return true;

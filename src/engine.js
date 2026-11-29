@@ -13,11 +13,13 @@ import {
   buildStagePromptInjection,
   diffuseRumorsLocal,
   formatActiveWorldTrends,
+  formatRecentInteractions,
   pushRumor,
   recordKnows,
   refreshEncounterQueue,
   runIsolatedNpcUpdates,
   updatePresenceAndSnapshots,
+  upsertNpcInteraction,
   upsertWorldTrend
 } from "./livingWorld.js";
 import {
@@ -63,6 +65,7 @@ export const COMPACT_SYSTEM_PROMPT = `你是「NPC Life · 活世界」的后台
   "在场NPC": ["仅本轮正文中实际同场互动的角色正式名"],
   "移除NPC": ["仅确实死亡的已追踪角色名"],
   "世界近况": [{"地点":"城北/全域","内容":"公开大事件如戒严/天灾/祭典（仅正文新发生公开大事时返，平时省略）","范围":"公开|传闻"}],
+  "幕后交集": [{"类型":"交易|赠物|合作|争执|暗算|求助|结盟|撞破|传信","参与":["角色A","角色B"],"地点":"地点","内容":"两个离场/关联角色私下发生的真实动作或事件（非闲聊，严守防全知，无则省略）","余波":"实质后果（如物品易手/添伤/债务/芥蒂/新盘算，且须同步写入双方状态卡对应字段）","传闻":"可选"}],
   "新命运钟": [{"npc":"角色名","location":"地点","title":"若无人干预会恶化的定时危机（如中毒/被囚断粮/重伤，无则省略）","deadlineDays":14,"outcome":"dead|critical|missing|leave|betray"}],
   "角色名": {
     "身份锚点": "角色核心底色与典型一天（新建必填）",
@@ -116,7 +119,7 @@ export const FULL_SYSTEM_PROMPT = `你是「NPC Life · 活世界」——维护
 
 输出格式要求：
 - 只输出一个完整 JSON 对象，首个非空白字符必须是 {，最后一个必须是 }。禁止任何解释、Markdown 代码围栏及 <think> / <reasoning> 等思维标签；JSON 字符串内禁止裸换行。
-- 顶层键只能是 "剧情时间"、"在场NPC"（可选字符串数组）、"移除NPC"、"世界近况"（可选）、"新命运钟"（可选）与各 NPC 正式名（所有 NPC 一律平铺在顶层，不要包在分组数组里）。
+- 顶层键只能是 "剧情时间"、"在场NPC"（可选字符串数组）、"移除NPC"、"世界近况"（可选）、"幕后交集"（可选：[{"类型":"交易|赠物|合作|争执|暗算|求助|结盟|撞破|传信","参与":["角色A","角色B"],"地点":"","内容":"两个离场/关联角色私下发生的真实动作或事件（非闲聊，严守防全知）","余波":"实质后果（如物品易手/添伤/债务/芥蒂/新盘算，且须同步写入双方状态卡对应字段）","传闻":"可选"}]）、"新命运钟"（可选）与各 NPC 正式名（所有 NPC 一律平铺在顶层，不要包在分组数组里）。
 - "剧情时间" 严格读取自【最新回复】标注时刻（"YYYY-MM-DD HH:mm"，无明确时间可省略，严禁自创超前时间线）。`;
 
 export function getEffectiveSystemPrompt(settings) {
@@ -170,6 +173,14 @@ export function buildUpdateMessages({
     if (trendBlock) {
       staticParts.push(
         `【当前世界近况（背景局势：公开大事可作为 NPC 幕后生活参考，但须体现消息渠道如“听街坊说…”，严禁当作本轮新事件或无视防全知）】\n${trendBlock}`
+      );
+    }
+  }
+  if (settings.livingWorld?.npcInteractionsEnabled !== false) {
+    const interBlock = formatRecentInteractions(chatState, 3);
+    if (interBlock) {
+      staticParts.push(
+        `【近期 NPC 幕后交集（供延续已有暗线；非参与者不知情，勿重复照抄）】\n${interBlock}`
       );
     }
   }
@@ -332,7 +343,7 @@ function mergeKeyEvents(existingText, incomingText) {
 export function mergeUpdateResponse(chatState, parsedData, settings, playerName = "", inSceneNames = []) {
   if (!parsedData || typeof parsedData !== "object") return { changedNpcs: [], addedNpcs: [] };
 
-  const metaKeys = new Set(["剧情时间", "移除NPC", "世界近况", "新命运钟", "storyTime", "removeNpcs"]);
+  const metaKeys = new Set(["剧情时间", "移除NPC", "世界近况", "幕后交集", "新命运钟", "storyTime", "removeNpcs"]);
   if (typeof parsedData["剧情时间"] === "string" && parsedData["剧情时间"].trim()) {
     chatState.storyTime = parsedData["剧情时间"].trim();
   } else if (parsedData["剧情时间"] && typeof parsedData["剧情时间"] === "object") {
@@ -513,7 +524,37 @@ export function mergeUpdateResponse(chatState, parsedData, settings, playerName 
     }
   }
 
-  return { changedNpcs, addedNpcs, reportedInScene: Array.from(reportedSet) };
+  // Optional 0-extra-request off-stage NPC-to-NPC interactions (participant-only ledger facts)
+  const addedInteractionIds = [];
+  if (settings.livingWorld?.npcInteractionsEnabled !== false && Array.isArray(parsedData["幕后交集"])) {
+    const beforeIxIds = new Set((chatState.world?.interactions || []).map((x) => x && x.id).filter(Boolean));
+    for (const rawIx of parsedData["幕后交集"]) {
+      if (!rawIx || typeof rawIx !== "object") continue;
+      const rawParticipants = Array.isArray(rawIx["参与"])
+        ? rawIx["参与"]
+        : Array.isArray(rawIx.npcs)
+          ? rawIx.npcs
+          : [];
+      const resolvedList = rawParticipants
+        .map((n) => findExistingNpcByNameOrAlias(chatState.npcs, n) || String(n || "").trim())
+        .filter((n) => n && chatState.npcs[n] && !isDeceased(chatState, n));
+      const entry = upsertNpcInteraction(chatState, {
+        kind: rawIx["类型"] || rawIx.kind || rawIx.type || "",
+        npcs: resolvedList,
+        location: rawIx["地点"] || rawIx.location || "",
+        summary: rawIx["内容"] || rawIx.summary || "",
+        fallout: rawIx["余波"] || rawIx["结果"] || rawIx.fallout || rawIx.outcome || "",
+        rumor: rawIx["传闻"] || rawIx.rumor || "",
+        storyTime: chatState.storyTime
+      });
+      if (entry && !beforeIxIds.has(entry.id)) {
+        beforeIxIds.add(entry.id);
+        addedInteractionIds.push(entry.id);
+      }
+    }
+  }
+
+  return { changedNpcs, addedNpcs, reportedInScene: Array.from(reportedSet), addedInteractionIds };
 }
 
 /**
@@ -597,6 +638,7 @@ export function createNpcLifeEngine(host) {
     });
     const playerName = host.chat.getPlayerInfo?.().name || "";
     const currentFloor = Math.max(0, host.chat.lastMessageId?.() ?? 0);
+    const stageRole = settings.livingWorld?.stageInjectRole === "user" ? "user" : "system";
     const stageText = stageEnabled
       ? buildStagePromptInjection(chatState, settings, {
           recentReply: recentText,
@@ -607,7 +649,7 @@ export function createNpcLifeEngine(host) {
         })
       : "";
     await host.prompt.setInjection(parallelText, depth);
-    await host.prompt.setStageInjection?.(stageText, stageDepth);
+    await host.prompt.setStageInjection?.(stageText, stageDepth, stageRole);
     return { parallelText, stageText };
   };
 
@@ -677,6 +719,8 @@ export function createNpcLifeEngine(host) {
         model: p.model,
         direct: p.direct !== false,
         temperature: p.temperature,
+        sendTemperature: p.sendTemperature !== false,
+        extraBody: p.extraBody || "",
         maxTokens: p.maxTokens,
         timeoutSec: p.timeoutSec
       };
@@ -775,6 +819,14 @@ export function createNpcLifeEngine(host) {
         r.heardBy = r.heardBy.map((n) => (n === oldName ? cleanNew : n));
       }
     }
+    for (const ix of chatState.world.interactions || []) {
+      if (Array.isArray(ix.npcs)) {
+        ix.npcs = ix.npcs.map((n) => (n === oldName ? cleanNew : n));
+      }
+      if (Array.isArray(ix.surfacedBy)) {
+        ix.surfacedBy = ix.surfacedBy.map((n) => (n === oldName ? cleanNew : n));
+      }
+    }
     const em = chatState.world.encounterMeta;
     if (em) {
       if (em.pinnedNpc === oldName) em.pinnedNpc = cleanNew;
@@ -797,6 +849,9 @@ export function createNpcLifeEngine(host) {
     delete chatState.world.deceased[name];
     chatState.world.clocks = chatState.world.clocks.filter((c) => c.npc !== name);
     chatState.world.queue = chatState.world.queue.filter((q) => q.npc !== name);
+    chatState.world.interactions = (chatState.world.interactions || []).filter(
+      (ix) => Array.isArray(ix.npcs) && !ix.npcs.includes(name)
+    );
     const em = chatState.world.encounterMeta;
     if (em) {
       if (em.pinnedNpc === name) em.pinnedNpc = "";
@@ -885,8 +940,11 @@ export function createNpcLifeEngine(host) {
 
     runningUpdateForce = Boolean(force);
     runningUpdate = (async () => {
+      await Promise.resolve();
       try {
-        const recentCount = Math.max(1, Math.min(6, Number(settings.recentReplyCount) || 2));
+        const interval = Math.max(1, Math.min(5, Math.round(Number(settings.autoUpdateInterval) || 1)));
+        const baseRecentCount = Math.max(1, Math.min(6, Number(settings.recentReplyCount) || 2));
+        const recentCount = interval > 1 ? Math.min(6, Math.max(baseRecentCount, interval)) : baseRecentCount;
         const recentMsgs = host.chat.getRecentAssistantMessages(recentCount);
         if (!recentMsgs.length) {
           return { ok: false, skipped: true, reason: "暂无 AI 回复可分析" };
@@ -894,6 +952,19 @@ export function createNpcLifeEngine(host) {
 
         const latestMsg = recentMsgs[recentMsgs.length - 1];
         const floorId = latestMsg.message_id;
+
+        if (!force && interval > 1 && Number(chatState.lastProcessedFloor) >= 0) {
+          const probeMsgs = host.chat.getRecentAssistantMessages(interval + 4);
+          const pendingCount = probeMsgs.filter(
+            (m) => m.message_id > Number(chatState.lastProcessedFloor) && m.message_id <= floorId
+          ).length;
+          if (pendingCount > 0 && pendingCount < interval) {
+            const msg = `攒批省流中（已累积 ${pendingCount}/${interval} 条 AI 回复）`;
+            recordDiagnostic({ kind: "update", status: "skipped", detail: msg });
+            emitChange();
+            return { ok: false, skipped: true, reason: msg };
+          }
+        }
         const replyCap = settings.cost?.tokenSlimMode !== false ? Number(settings.cost?.replyCharCap) || 0 : 0;
         const cleanedReplies = recentMsgs.map((m, idx) => {
           const label = idx === recentMsgs.length - 1 ? "最新回复" : `较早回复 ${idx + 1}`;
@@ -1050,7 +1121,8 @@ export function createNpcLifeEngine(host) {
         updatePresenceAndSnapshots(chatState, {
           inSceneNames: effectiveInScene,
           floorId,
-          storyTime: chatState.storyTime
+          storyTime: chatState.storyTime,
+          skipInteractionIds: merged.addedInteractionIds
         });
         diffuseRumorsLocal(chatState);
         refreshEncounterQueue(chatState, effectiveInScene);
@@ -1091,6 +1163,7 @@ export function createNpcLifeEngine(host) {
     }
     lastGenGuardKey = guardKey;
     runningBeforeGen = (async () => {
+      await Promise.resolve();
       try {
         budget.reset(guardKey, settings.cost?.maxSubApiCallsPerTurn ?? 3);
         const recent = host.chat.getRecentAssistantMessages(1)[0]?.message || "";

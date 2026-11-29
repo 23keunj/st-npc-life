@@ -984,7 +984,7 @@ export function mountUi(host, engine) {
           <div class="nl4-box">
             <b>📒 知情账本（最近 10 条）</b>
             <div class="nl4-list-mini">
-              ${knows.length ? knows.map((k) => `<div><b>${esc(k.npc)}</b> [${k.source === "rumor" ? "传闻" : "亲见"}]：${esc(k.fact)}</div>`).join("") : '<div class="nl4-muted">暂无记录</div>'}
+              ${knows.length ? knows.map((k) => `<div><b>${esc(k.npc)}</b> [${k.source === "rumor" ? "传闻" : k.source === "peer" ? "交集" : "亲见"}]：${esc(k.fact)}</div>`).join("") : '<div class="nl4-muted">暂无记录</div>'}
             </div>
           </div>
           <div class="nl4-box">
@@ -1041,6 +1041,39 @@ export function mountUi(host, engine) {
                       </details>`
                     : ""
                 }`;
+            })()}
+          </div>
+        </div>
+
+        <div class="nl4-box">
+          <b>📜 NPC 幕后交互簿（非聊天 · 动作/交易/冲突/赠物与余波 · 0 额外请求）</b>
+          <div class="nl4-card-list" style="margin-top:8px">
+            ${(() => {
+              const interactions = Array.isArray(w.interactions) ? w.interactions : [];
+              if (!interactions.length) {
+                return '<div class="nl4-muted">暂无幕后交互。当两位离场或关联角色在剧情外发生交易、赠物、合作、争执或暗算等实事时，会连同实质余波记录于此（仅参与者知情，出场后自然留痕）。</div>';
+              }
+              return interactions
+                .slice(0, 10)
+                .map((it) => {
+                  const kind = String(it.kind || "互动");
+                  const toneClass = /^(争执|暗算|撞破)$/.test(kind)
+                    ? "nl4-ix-danger"
+                    : /^(交易|赠物)$/.test(kind)
+                      ? "nl4-ix-trade"
+                      : /^(合作|结盟|求助)$/.test(kind)
+                        ? "nl4-ix-ally"
+                        : "";
+                  return `<div class="nl4-card">
+                    <div class="nl4-card-head">
+                      <div class="nl4-row-gap"><span class="nl4-badge nl4-ix-badge ${toneClass}">${esc(kind)}</span><b>${esc((it.npcs || []).join(" × "))}</b>${it.location ? ` <span class="nl4-muted">@${esc(it.location)}</span>` : ""}${it.storyTime ? ` <span class="nl4-muted">· ${esc(it.storyTime)}</span>` : ""}</div>
+                      <button type="button" class="nl4-btn nl4-btn-sm nl4-btn-danger" data-act="del-interaction" data-id="${esc(it.id)}">删</button>
+                    </div>
+                    <div>${esc(it.summary)}</div>
+                    ${it.fallout ? `<div class="nl4-ix-fallout"><b>余波：</b>${esc(it.fallout)}</div>` : ""}
+                  </div>`;
+                })
+                .join("");
             })()}
           </div>
         </div>
@@ -1134,6 +1167,21 @@ export function mountUi(host, engine) {
             ${renderControlRow({ title: "请求超时秒数", desc: "超过设定秒数自动中止，避免后台卡死（15~240 秒）", controlHtml: `<input class="nl4-input nl4-num" type="number" min="15" max="240" data-api="timeoutSec" value="${esc(api.timeoutSec)}">` })}
             ${renderToggleRow({ title: "浏览器直连副 API（推荐）", desc: "开启后直接请求上述端点；若遇跨域 CORS 拦截再关闭改走酒馆转发", attrs: 'data-api="direct"', checked: api.direct !== false })}
           </div>
+          <details style="margin-top:8px">
+            <summary class="nl4-muted" style="cursor:pointer">🛠️ 进阶兼容（关深度思考 / 附加请求体参数 / 温度开关）</summary>
+            <div class="nl4-setting-list" style="margin-top:8px">
+              ${renderToggleRow({ title: "发送温度参数（temperature）", desc: "遇推理模型或特殊中转站一发 temperature 就报 400 时可关闭", attrs: 'data-api="sendTemperature"', checked: api.sendTemperature !== false })}
+            </div>
+            <label style="display:block;margin-top:8px">附加请求体 JSON 参数（仅浏览器直连生效，合并进请求 Body；留空照旧）
+              <textarea class="nl4-textarea" id="nl4-api-extra-body" rows="2" data-api="extraBody" placeholder='例如：{"enable_thinking":false}'>${esc(api.extraBody || "")}</textarea>
+            </label>
+            <div class="nl4-row-gap" style="margin-top:6px">
+              <button type="button" class="nl4-btn nl4-btn-sm" data-act="fill-extra-body" data-preset="qwen">DeepSeek/Qwen 关思考</button>
+              <button type="button" class="nl4-btn nl4-btn-sm" data-act="fill-extra-body" data-preset="ark">火山方舟关思考</button>
+              <button type="button" class="nl4-btn nl4-btn-sm" data-act="fill-extra-body" data-preset="effort">reasoning_effort: none</button>
+              <button type="button" class="nl4-btn nl4-btn-sm" data-act="fill-extra-body" data-preset="clear">清空</button>
+            </div>
+          </details>
         </div>
 
         <div class="nl4-box">
@@ -1221,6 +1269,7 @@ export function mountUi(host, engine) {
           <div class="nl4-setting-list" style="margin-top:6px">
             ${renderToggleRow({ title: "启用 NPC Life 后台引擎", desc: "总开关；关闭后不会自动请求副 API 或向主模型注入提示词", attrs: 'data-setting="enabled"', checked: settings.enabled })}
             ${renderToggleRow({ title: "AI 回复后自动更新角色", desc: "每轮新剧情结束后自动用副 API 推进在场与幕后角色状态", attrs: 'data-setting="autoUpdate"', checked: settings.autoUpdate })}
+            ${renderControlRow({ title: "自动更新步长（攒批省流）", desc: "默认每 1 条回复更新 1 次；设为 2~5 可攒够 N 条再一次更新（手动「立即更新」不受限）", controlHtml: `<input class="nl4-input nl4-num" type="number" min="1" max="5" data-setting-num="autoUpdateInterval" value="${esc(settings.autoUpdateInterval ?? 1)}">` })}
             ${renderToggleRow({ title: "自动识别并建档新 NPC", desc: "关闭后仅更新已追踪名单中的角色，不再为新出场人物建卡", attrs: 'data-setting="autoTrack"', checked: settings.autoTrack })}
           </div>
         </div>
@@ -1250,6 +1299,15 @@ export function mountUi(host, engine) {
             ${renderToggleRow({ title: "在场 NPC 暗剧本（只演行动不剧透）", desc: "把在场角色的「藏起来的打算」以分步演出、防洗白原则注给主模型（最多 3 人，连续未变自动防复读）", attrs: 'data-lw="secretScriptEnabled"', checked: lw.secretScriptEnabled !== false })}
             ${renderToggleRow({ title: "启用独立即时演出通道（Depth 1）", desc: "把暗剧本与本轮偶遇放进紧贴玩家输入上方的独立通道，执行力强且严格低于玩家 OOC 指令", attrs: 'data-lw="stageInjectEnabled"', checked: lw.stageInjectEnabled !== false })}
             ${renderControlRow({ title: "即时演出通道深度 (Depth)", desc: "默认 1（紧贴玩家最新输入上方，既防被长文稀释又让位于 OOC）", controlHtml: `<input class="nl4-input nl4-num" type="number" min="0" max="5" data-lw-depth="stageInjectDepth" value="${esc(lw.stageInjectDepth ?? 1)}">` })}
+            ${renderControlRow({
+              title: "即时演出通道注入角色",
+              desc: "默认 system；若所用中转站会丢弃或弱化中段 system 消息，可切换为 user",
+              controlHtml: `<select class="nl4-input nl4-select-sm" data-lw="stageInjectRole">
+                <option value="system" ${(lw.stageInjectRole || "system") === "system" ? "selected" : ""}>system（默认）</option>
+                <option value="user" ${lw.stageInjectRole === "user" ? "selected" : ""}>user（兼容易吞 system 中转）</option>
+              </select>`
+            })}
+            ${renderToggleRow({ title: "启用 NPC 幕后交集（0 额外请求）", desc: "允许离场或关联 NPC 在剧情外私下碰面/传信/交易，并仅写入参与者知情账本", attrs: 'data-lw="npcInteractionsEnabled"', checked: lw.npcInteractionsEnabled !== false })}
             ${renderControlRow({
               title: "世界阻力 / 真实度",
               desc: "柔和几乎 0 额外消耗；写实/硬核让 NPC 按利益算计、拒绝或设局，幕后也会遇真实挫折",
@@ -1658,6 +1716,31 @@ export function mountUi(host, engine) {
       return;
     }
 
+    if (act === "del-interaction") {
+      const w = engine.getChatState().world;
+      w.interactions = (w.interactions || []).filter((x) => x.id !== actBtn.dataset.id);
+      await engine.persistState(null, false);
+      return;
+    }
+
+    if (act === "fill-extra-body") {
+      const presets = {
+        qwen: '{"enable_thinking":false}',
+        ark: '{"thinking":{"type":"disabled"}}',
+        effort: '{"reasoning_effort":"none"}',
+        clear: ""
+      };
+      const val = presets[actBtn.dataset.preset] ?? "";
+      const ta = panel.querySelector("#nl4-api-extra-body");
+      if (ta) ta.value = val;
+      updateSettingsSilently((s) => {
+        s.api.extraBody = val;
+        return s;
+      });
+      notify("info", val ? `已填入附加参数：${val}` : "已清空附加请求参数");
+      return;
+    }
+
     if (act === "save-api-profile" || act === "save-as-api-profile") {
       flushApiInputs();
       const s = engine.getSettings();
@@ -1913,7 +1996,11 @@ export function mountUi(host, engine) {
     if (el.dataset.settingNum) {
       const k = el.dataset.settingNum;
       updateSettingsSilently((s) => {
-        s[k] = Math.max(1, Math.min(6, Math.round(Number(el.value) || 2)));
+        if (k === "autoUpdateInterval") {
+          s[k] = Math.max(1, Math.min(5, Math.round(Number(el.value) || 1)));
+        } else {
+          s[k] = Math.max(1, Math.min(6, Math.round(Number(el.value) || 2)));
+        }
         return s;
       });
       return;

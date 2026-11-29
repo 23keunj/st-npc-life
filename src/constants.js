@@ -1,4 +1,4 @@
-export const VERSION = "4.2.0";
+export const VERSION = "4.2.1";
 export const PLUGIN_NAME = "NPC Life · 活世界";
 
 // Brand-new independent storage keys (zero collision with legacy Bifa)
@@ -19,6 +19,7 @@ export const MAX_TERMINAL_LEDGER = 25;
 export const MAX_RUMORS = 20;
 export const MAX_QUEUE = 12;
 export const MAX_WORLD_TRENDS = 5;
+export const MAX_INTERACTIONS = 15;
 
 export const WB_FIELD_DEFS = [
   { key: "身份锚点", label: "身份锚点", group: "core" },
@@ -61,6 +62,7 @@ export function createDefaultSettings() {
     version: 4,
     enabled: true,
     autoUpdate: true,
+    autoUpdateInterval: 1, // 1..5: update every N assistant replies
     autoTrack: true,
     minReplyChars: 120,
     recentReplyCount: 2,
@@ -69,7 +71,7 @@ export function createDefaultSettings() {
     uiLayout: "auto", // "auto" | "desktop" | "mobile"
 
     // Sub-API config (STRICTLY secondary API only, 0 main-model fallback)
-    apiProfiles: [], // [{ id, name, apiurl, key, model, direct, temperature, maxTokens, timeoutSec }]
+    apiProfiles: [], // [{ id, name, apiurl, key, model, direct, temperature, sendTemperature, extraBody, maxTokens, timeoutSec }]
     activeApiProfileId: "",
     api: {
       apiurl: "",
@@ -77,6 +79,8 @@ export function createDefaultSettings() {
       model: "",
       direct: true,
       temperature: 0.5,
+      sendTemperature: true,
+      extraBody: "",
       maxTokens: 4096,
       timeoutSec: 90
     },
@@ -105,6 +109,8 @@ export function createDefaultSettings() {
       secretScriptEnabled: true, // Inject in-scene NPCs' hidden plans as actor subtext (max 3, Show Don't Tell)
       stageInjectEnabled: true, // Dedicated depth=1 stage channel for OOC-subordinate actor subtext & encounters
       stageInjectDepth: 1,
+      stageInjectRole: "system", // "system" | "user"
+      npcInteractionsEnabled: true, // 0-extra-request off-stage NPC-to-NPC interactions
       encounterFrequency: "normal", // "off" | "low" | "normal" | "high"
       worldFriction: "gentle", // "gentle" | "realistic" | "hardcore"
       isolatedNpcCalls: false,
@@ -142,6 +148,7 @@ export function createEmptyChatState() {
       rumors: [],
       queue: [],
       trends: [], // [{ id, location, content, scope, status, storyTime, createdAt }]
+      interactions: [], // [{ id, npcs, location, summary, storyTime, createdAt }]
       clocks: [],
       deceased: {}, // { [name]: { at, reason, clockId, revealed, revealedAt, location, traces } }
       clockScanHashes: [],

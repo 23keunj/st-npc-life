@@ -29,6 +29,8 @@ export function sanitizeApiProfile(raw = {}, fallbackIdx = 0) {
     model,
     direct: src.direct !== false,
     temperature: Number.isFinite(temp) ? Math.max(0, Math.min(2, temp)) : 0.5,
+    sendTemperature: src.sendTemperature !== false,
+    extraBody: String(src.extraBody || "").trim(),
     maxTokens: Number.isFinite(maxTok) && maxTok > 0 ? Math.round(maxTok) : 4096,
     timeoutSec: Number.isFinite(timeout) ? Math.max(15, Math.min(240, Math.round(timeout))) : 90
   };
@@ -48,6 +50,9 @@ function mergeSettings(raw) {
       : "normal";
   const rawDepth = Number(lwRaw.stageInjectDepth);
   const stageInjectDepth = Number.isFinite(rawDepth) ? Math.max(0, Math.min(5, Math.round(rawDepth))) : 1;
+  const stageInjectRole = lwRaw.stageInjectRole === "user" ? "user" : "system";
+  const rawInterval = Number(raw.autoUpdateInterval);
+  const autoUpdateInterval = Number.isFinite(rawInterval) ? Math.max(1, Math.min(5, Math.round(rawInterval))) : 1;
 
   const profiles = Array.isArray(raw.apiProfiles)
     ? raw.apiProfiles.filter((p) => p && typeof p === "object").map((p, idx) => sanitizeApiProfile(p, idx))
@@ -58,9 +63,15 @@ function mergeSettings(raw) {
   return {
     ...base,
     ...raw,
+    autoUpdateInterval,
     apiProfiles: profiles,
     activeApiProfileId,
-    api: { ...base.api, ...(raw.api || {}) },
+    api: {
+      ...base.api,
+      ...(raw.api || {}),
+      sendTemperature: raw.api?.sendTemperature !== false,
+      extraBody: String(raw.api?.extraBody || "").trim()
+    },
     worldbook: {
       ...base.worldbook,
       ...(raw.worldbook || {}),
@@ -76,6 +87,8 @@ function mergeSettings(raw) {
       ...lwRaw,
       stageInjectEnabled: lwRaw.stageInjectEnabled !== false,
       stageInjectDepth,
+      stageInjectRole,
+      npcInteractionsEnabled: lwRaw.npcInteractionsEnabled !== false,
       encounterFrequency: validFreq,
       worldFriction: validFriction
     },
@@ -267,6 +280,23 @@ export function normalizeChatState(raw) {
       rumors: Array.isArray(w.rumors) ? w.rumors : [],
       queue: Array.isArray(w.queue) ? w.queue : [],
       trends: Array.isArray(w.trends) ? w.trends : [],
+      interactions: Array.isArray(w.interactions)
+        ? w.interactions
+            .filter((it) => it && typeof it === "object" && Array.isArray(it.npcs) && it.npcs.length >= 2 && it.summary)
+            .map((it) => ({
+              id: String(it.id || `ix_${Date.now().toString(36)}`),
+              kind: String(it.kind || "互动").trim().slice(0, 8) || "互动",
+              npcs: Array.from(new Set(it.npcs.map((n) => String(n || "").trim()).filter(Boolean))),
+              location: String(it.location || "").trim(),
+              summary: String(it.summary || "").trim(),
+              fallout: String(it.fallout || "").trim(),
+              surfacedBy: Array.isArray(it.surfacedBy)
+                ? Array.from(new Set(it.surfacedBy.map((n) => String(n || "").trim()).filter(Boolean)))
+                : [],
+              storyTime: String(it.storyTime || "").trim(),
+              createdAt: Number(it.createdAt) || Date.now()
+            }))
+        : [],
       clocks: Array.isArray(w.clocks) ? w.clocks : [],
       deceased: w.deceased && typeof w.deceased === "object" ? w.deceased : {},
       clockScanHashes: Array.isArray(w.clockScanHashes) ? w.clockScanHashes : [],

@@ -133,6 +133,21 @@ function isErrorTextPayload(text) {
   return s.startsWith("[API 错误]") || s.startsWith("[API Error]") || /^API Error:/i.test(s);
 }
 
+function parseExtraBodyJson(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(s);
+  } catch {
+    throw new Error('附加请求体参数（extraBody）必须是合法的 JSON 对象，例如 {"enable_thinking":false}');
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error('附加请求体参数（extraBody）必须是 JSON 对象，例如 {"enable_thinking":false}');
+  }
+  return parsed;
+}
+
 async function fetchDirectOnce(api, messages, maxTokens, signal, opts = {}) {
   const url = normalizeEndpoint(api.apiurl);
   const headers = { "Content-Type": "application/json" };
@@ -142,11 +157,17 @@ async function fetchDirectOnce(api, messages, maxTokens, signal, opts = {}) {
   const body = {
     model: String(api.model).trim(),
     messages,
-    temperature: Number.isFinite(Number(api.temperature)) ? Number(api.temperature) : 0.5,
     stream: false
   };
+  if (api.sendTemperature !== false) {
+    body.temperature = Number.isFinite(Number(api.temperature)) ? Number(api.temperature) : 0.5;
+  }
   if (maxTokens != null && Number(maxTokens) > 0) {
     body.max_tokens = Math.round(Number(maxTokens));
+  }
+  const extra = parseExtraBodyJson(api.extraBody);
+  if (extra) {
+    Object.assign(body, extra);
   }
 
   const res = await fetch(url, {
@@ -205,9 +226,11 @@ async function callViaTavernRelayOnce(host, api, messages, maxTokens, timeoutMs 
   const customApi = {
     apiurl: normalizeRelayBaseUrl(api.apiurl),
     key: String(api.key || "").trim(),
-    model: String(api.model).trim(),
-    temperature: Number.isFinite(Number(api.temperature)) ? Number(api.temperature) : 0.5
+    model: String(api.model).trim()
   };
+  if (api.sendTemperature !== false) {
+    customApi.temperature = Number.isFinite(Number(api.temperature)) ? Number(api.temperature) : 0.5;
+  }
   if (maxTokens != null && Number(maxTokens) > 0) {
     customApi.max_tokens = Math.round(Number(maxTokens));
   }

@@ -10,12 +10,14 @@ import {
 } from "./clocks.js";
 import {
   buildMainPromptInjection,
+  buildStagePromptInjection,
   diffuseRumorsLocal,
   formatActiveWorldTrends,
   pushRumor,
   recordKnows,
   refreshEncounterQueue,
   runIsolatedNpcUpdates,
+  updatePresenceAndSnapshots,
   upsertWorldTrend
 } from "./livingWorld.js";
 import {
@@ -23,6 +25,7 @@ import {
   loadSettings,
   normalizeChatState,
   rollbackToLatestValidFloor,
+  sanitizeApiProfile,
   sanitizeNpcCard,
   saveChatState,
   saveFloorSnapshot,
@@ -33,39 +36,45 @@ import {
   cleanReplyText,
   detectInSceneNpcs,
   estimateTokens,
+  extractNarrativeForPresence,
   extractStoryDate,
   normalizeAliases
 } from "./text.js";
 import { findNpcPersonaRef, formatWorldbookEntry, readRelevantWorldbook, syncWorldbook } from "./worldbook.js";
 
-export const COMPACT_SYSTEM_PROMPT = `你是「NPC Life · 活世界」的后台幕后状态引擎：当主角离开 NPC 视野后，让世界里的 NPC 依然按自身逻辑真实生活。
+export const COMPACT_SYSTEM_PROMPT = `你是「NPC Life · 活世界」的后台幕后状态引擎：让世界里的 NPC 在主角视野之外也拥有真实、立体的生活与人际盘算。
 只输出严格 JSON（首个非空白字符必须是 {，最后一个必须是 }；禁止 <think> / <reasoning> / Markdown 代码围栏及任何 JSON 外文本）。
 
 核心铁律（按优先级）：
 1. 防全知（最高优先级）：未在最新正文中出场的 NPC 不知道正文里发生的事，也不知晓主角最新输入（除非正文写明传信/转述）。严禁清洗旧卡里已有的真实经历；严禁把未告知的正文事件写入幕后 NPC 任何字段。
-2. 主角去中心化：NPC 为自己而活，绝不围绕主角旋转或刻意迎合主角。即使关系紧密，其内心与日程也必须保留自己的事业、烦恼、人际圈与独立追求。
-3. 时间推进与反雷同：核心三字段「当前在做 / 当前状态 / 位置」每轮必返，且必须与最新正文时刻一致、真正往前推进（已有计划/目标就落到行动进展上，否则用生活流体现推移，严禁换近义词原地踏步）。
-4. 身份锚点与一致性：首次建卡必填「身份锚点」（身份/性格底色/典型一天作息与常来往的人），已有锚点保持稳定；具体名词不可泛化（旧卡写“玩偶/城北药铺”等具体物件地点，严禁改写为“礼物/某处”）。
-5. 角色筛选与别名（切勿遗漏在场角色）：凡是在【最新回复】中实际在场互动、对话或有明确戏份的重要角色（无论有正式姓名，还是如“姐姐/管家/老师”这类固定核心称谓），都要**全部识别并平铺建档，严禁漏掉任何一位在场重要角色**！只排除主角本人与无台词纯背景路人/店员。昵称/曾用名合并入原正式名下并写入 "别名" 数组。
-6. 增量返回与精炼输出：除核心三字段外，其余字段仅在有实质变化时返回，单字段控制在 1 句话内以防多角色输出被截断；仅确实死亡的已建档角色列入 "移除NPC"（远行/失联绝不移除）。若旧的「藏起来的打算」已实施、暴露或放弃，或「伤势/体力」已痊愈，请显式返回空字符串 "" 清空该字段（或更新为新的下一步打算）。
+2. 主角去中心化与三层驱动（拒绝全员冷场，也拒绝无脑围着主角转）：
+   - 第一优先：世界书与人设赋予角色自己的核心主目标与执念，绝不为讨好主角放弃自我；
+   - 第二优先：与主角已有羁绊、未完成约定、利益冲突或共同线索的关联角色，须出于自身利害（而非讨好主角）在幕后与主角产生因果交集（如暗中打听、竞争、防备、利用或借势；外围弱关系角色不要强行扯上主角）；
+   - 第三优先：纯个人生活流点缀时间推移与日常烟火气。
+3. 人性三光谱（严禁全员老好人，也严禁无脑全员反派）：
+   - 允许并存「体己善意私心 / 现实灰度算计（藏半截情报、坐地起价、甩锅、试探套话）/ 有因可循的敌意暗算（仅当人设本就阴暗势利、立场对立、嫉妒怨恨或主角露富/招惹时自然生出）」。善良守信者不强行黑化。
+4. 时间推进、归属位置与反雷同：核心三字段「当前在做 / 当前状态 / 位置」每轮必返且随剧情时刻推进，严禁换近义词原地踏步；「位置」必须写清归属或具名地标（如“主角家客厅 / 林霜自家公寓 / 城北药铺”），禁止只写“房间 / 家里 / 街道”等无主泛词；具体名词不可泛化。
+5. 角色筛选与在场核对：凡是在【最新回复】中实际在场互动、对话或有明确戏份的重要角色（无论正式姓名还是“姐姐/管家/老师”等固定核心称谓）全部识别平铺建档，只排除主角本人与无台词纯背景路人；昵称合并入正式名并写入 "别名"。同时在顶层 "在场NPC" 列出本轮正文中实际同场互动的角色正式名（仅在状态栏列表出现、未实际同场者勿列入）。
+6. 增量返回与分步推进：除核心三字段外，其余字段仅在有实质变化时返回，单字段控制在 1 句话内防截断；仅确实死亡的角色列入 "移除NPC"（远行/失联不移除）。若在场角色的「藏起来的打算」本轮已试探、受阻、实施或被识破，下轮必须推进到下一阶段（改策略/收手/曝光收尾）或显式返回 "" 清空，严禁原句照抄连挂多轮；「伤势/体力」痊愈亦返回 "" 清空。
 
 输出 JSON 结构：
 {
   "剧情时间": "YYYY-MM-DD HH:mm（严格以正文为准，无明确时间可省略）",
+  "在场NPC": ["仅本轮正文中实际同场互动的角色正式名"],
   "移除NPC": ["仅确实死亡的已追踪角色名"],
   "世界近况": [{"地点":"城北/全域","内容":"公开大事件如戒严/天灾/祭典（仅正文新发生公开大事时返，平时省略）","范围":"公开|传闻"}],
   "新命运钟": [{"npc":"角色名","location":"地点","title":"若无人干预会恶化的定时危机（如中毒/被囚断粮/重伤，无则省略）","deadlineDays":14,"outcome":"dead|critical|missing|leave|betray"}],
   "角色名": {
     "身份锚点": "角色核心底色与典型一天（新建必填）",
     "别名": ["昵称或绰号"],
-    "位置": "当前所在具体地点",
+    "位置": "带归属或具名地标的当前地点",
     "当前在做": "此刻正在做什么（随时间推进，不雷同）",
     "当前状态": "神态/情绪/外在可观察表现",
     "生活状态": "吃饭/洗漱/睡眠最新时刻（有变化时返）",
     "心事": "情感层：放不下或瞒着的念头（严格防全知）",
-    "藏起来的打算": "计划层：没说出口、正在盘算或悄悄动手的下一步",
+    "藏起来的打算": "计划层：没说出口的盘算、试探或具体下一步手段",
     "当前目标": "公开/中长期方向（含受挫与调整）",
-    "接下来想做": "紧接此刻的下一步（打算找主角可写明）",
+    "接下来想做": "紧接此刻的下一步（打算找/等主角可写明）",
     "近期关键事件": "值得跨楼层记住的新经历（YYYY-MM-DD 简述）",
     "未完成事项": [{"编号":"1","状态":"进行中|已完成|已作废","时间":"","内容":"含具体物品/人名/地点的约定","结果":""}],
     "衣物/随身物": "当下穿着与随身具体物件（有变动或新建时返）",
@@ -74,40 +83,40 @@ export const COMPACT_SYSTEM_PROMPT = `你是「NPC Life · 活世界」的后台
   }
 }`;
 
-export const FULL_SYSTEM_PROMPT = `你是「NPC Life · 活世界」——维护角色扮演世界幕后状态的系统：当主角离开某位 NPC 的视野后，让世界里的 NPC 依然保持“正在生活”的状态。
+export const FULL_SYSTEM_PROMPT = `你是「NPC Life · 活世界」——维护角色扮演世界幕后状态的系统：当主角离开某位 NPC 的视野后，让世界里的 NPC 依然保持“正在生活且各有盘算”的真实状态。
 
 核心原则：
-0. 主角去中心化（最高基调）：
-   - 绝对独立的人格与立场：任何 NPC 严禁刻意讨好或迎合主角，必须保持自身尊严、立场与既定性格，绝不为博取主角好感而降智或违背人设。
-   - 动态幕后生活：世界不围绕主角旋转，主角不在场时 NPC 拥有独立动机、轨迹与目标并自主推进；拒绝“主角光环”，主角的选择或不作为都会引发客观后果。
-   - 紧密关系也不是主角中心化的通行证：亲密 NPC 的内心世界（心事 / 当前目标 / 藏起来的打算 / 接下来想做）也必须有自己的事业、烦恼、人际圈与追求；无直接新互动时写它自己生活里的内容，不得大部分字段都围着主角转。
+0. 主角去中心化与三层驱动（给人真实去中心的体感，而非死水一潭）：
+   - 绝对独立的人格与立场：任何 NPC 严禁无底线讨好或迎合主角，必须保留自身尊严、利害与既定性格；紧密关系也不是主角中心化的通行证，亲密 NPC 同样拥有自己的事业、烦恼、社交圈与独立追求。
+   - 三层驱动优先级：① 首要推进世界书/人设赋予该角色自己的核心主目标与执念；② 仅针对与主角已有羁绊、未完成约定、利益冲突或共同线索的核心/关联角色，让其出于自身利益或戒备在幕后与主角产生因果交集（如打听、利用、防备、竞争或顺势借力；外围弱关系路人甲严禁强行扯上主角防假世界感）；③ 其余时间以个人生活流填充时间感。
+   - 人性三光谱（防全员圣人，也防全员反派）：真实世界里 NPC 的内心与打算应自然覆盖三类层次——体己善意私心、现实灰度算计（抬价、隐藏半截信息、甩锅、试探套话）、以及有因可循的敌意暗算（仅在人设本就阴暗势利、立场对立、嫉妒怨恨或主角露富/招惹对方时生成）。原本善良忠诚的角色严禁无端黑化。
 1. 时间推进与反雷同：
-   - 时间流逝（几十分钟 / 几小时 / 过夜 / 数日 / 数月）必然改变 NPC 状态；所有 NPC 状态时刻必须与【最新回复】结尾时刻一致（不超前不落后），作息贴合昼夜（白天不无故赖床，深夜不无故上班逛街，夜班/病中除外）。
-   - 反雷同自检：拿本轮「当前在做 / 位置 / 当前状态」对照旧卡，若只是换近义词原地踏步，必须重写为真正推进后的阶段/地点/行动；已有计划或目标时优先推进这些行动，无更大行动时再以生活流体现推移。
+   - 时间流逝（几十分钟 / 几小时 / 过夜 / 数日 / 数月）必然改变 NPC 状态；所有 NPC 状态时刻必须与【最新回复】结尾时刻一致，作息贴合昼夜。
+   - 反雷同自检：拿本轮「当前在做 / 位置 / 当前状态」对照旧卡，若只是换近义词原地踏步，必须重写为真正推进后的阶段/地点/行动。
 2. 不强行突变，允许行动自然进展：
-   - 没有依据就不凭空杀死角色或改写既定关系；若旧卡已有计划、目标、未完成事项或藏起来的打算，则按时间、性格与条件自然推进（正在执行 / 取得进展 / 受挫调整 / 完成）。
+   - 没有依据就不凭空杀死角色或改写既定关系；若旧卡已有计划、目标、未完成事项或藏起来的打算，则按时间、性格与条件自然推进（试探 / 实施 / 受挫调整 / 完成）。
 3. 深层动机与角色一致性：
-   - 行为由深层动机（守护所爱、生存、信念、补偿过往、野心等）驱动，而非表面标签；优先贴合世界书人设（职业、作息、家庭、社交圈），与已发生剧情冲突时以剧情为准；每个字段控制在 1~2 句。
-4. 动态字段分工与一致性铁律：
+   - 行为由深层动机（守护所爱、生存、利益、补偿过往、野心、嫉妒等）驱动；优先贴合世界书人设，与已发生剧情冲突时以剧情为准；每个字段控制在 1~2 句。
+4. 动态字段分工、归属地名与一致性铁律：
    - 具体名词不可泛化（优先级仅次于防全知）：旧卡写下的具体物品名 / 人名 / 地点 / 约定（如“玩偶”“市二医院”），除非正文明确改换或遗失，必须原样保留，严禁泛化为“礼物 / 东西 / 某处”。
-   - 「心事」（情感层：惦记/放不下/瞒着的念头）与「藏起来的打算」（计划层：没说出口的下一步手段）与「当前目标」（公开方向）分工明确；仅在有进展、新牵挂、改主意、动手或淡化时更新，不要因本轮未提及就清空旧心思。若旧的「藏起来的打算」确已实施完毕、被揭穿或彻底放弃，或「伤势/体力」已恢复正常，请显式返回空字符串 "" 予以清空（或改写为新的下一步打算）。
-   - 「衣物/随身物」只写当下具体穿戴物件；「伤势/体力」只写身体客观状况（无伤留空，不与「当前状态」的情绪重复）。
-5. 重要 NPC 判定、别名与移除：
-   - 仅实际出场/说话/行动且有明确姓名的角色才建档（新建一次性补全字段）；主角、无名角色与纯背景路人/店员不建档。
-   - 揭示正式姓名或出现昵称/绰号时，统一合并在正式名下并写入「别名」数组（不写单字称呼，不重复建两张卡）。
-   - 仅明确死亡的角色列入顶层「移除NPC」；远行、失联、离开故事均不移除，照常在幕后推进生活。
+   - 「位置」必须写清归属或具名地标（如“主角家客厅”“林霜自家公寓”“城北药铺”），禁止只写“房间 / 家里 / 街道”等无主泛词。
+   - 「心事」（情感层）、「藏起来的打算」（计划层：具体可执行的盘算或手段）与「当前目标」（公开方向）分工明确。若在场角色的「藏起来的打算」本轮已试探、受阻、实施完毕、被揭穿或放弃，下轮必须推进至下一阶段或显式返回 "" 清空，严禁连续多轮原句照抄！「伤势/体力」恢复正常亦返回 "" 清空。
+5. 重要 NPC 判定、在场核对、别名与移除：
+   - 仅实际出场/说话/行动且有明确姓名的角色（及固定核心称谓如姐姐/管家/老师）才建档；主角、无名角色与纯背景路人/店员不建档。
+   - 揭示正式姓名或出现昵称/绰号时，统一合并在正式名下并写入「别名」数组；仅明确死亡的角色列入顶层「移除NPC」，远行/失联不移除。
+   - 顶层可选返回 "在场NPC": ["仅本轮正文中实际同场互动的角色正式名"]，切勿把仅在文末状态栏/系统面板列出但未出场互动的角色算作在场。
 6. 增量更新与「未完成事项」台账：
    - 核心三字段「当前在做 / 当前状态 / 位置」每轮必返；其余字段仅在有实质变化时返回，未返回字段自动沿用旧值。
-   - 「未完成事项」只记录离散、可兑现的承诺/待办，内容须带具体物品/人名/地点与明确时间锚；仅当正文演到兑现/放弃，或与主角无关的 NPC 个人事务在幕后确已办完时改为「已完成 / 已作废」并写清「结果」。
+   - 「未完成事项」只记录离散、可兑现的承诺/待办，内容须带具体物品/人名/地点与明确时间锚；兑现或放弃后改为「已完成 / 已作废」并写清「结果」。
 7. 防全知铁律（第一优先级，覆盖所有字段）：
    - 每个 NPC 只知道自己亲眼看到、亲耳听到、亲身经历或正文明确写明被告知/传信的事。未出场的 NPC 不知道最新正文与【最新用户输入】里的任何内容，即使以“听说/担心”的形式也不得泄露未告知事件。
-   - 旧状态卡内容是其过往亲历，默认可信，严禁以“本轮正文没出现渠道”为由清洗旧记忆；但若旧卡误写入越界信息，本轮应修正为它自己知道的内容。
+   - 旧状态卡内容是其过往亲历，默认可信，严禁清洗旧记忆；若旧卡误写入越界信息，本轮修正为它自己知道的内容。
 8. 身份锚点：
    - 新建必填一句话「身份锚点」，概括其独立于主角的身份、性格底色与「典型一天」（几点起、白天在哪、常来往的人），后续只在人设被剧情改写时更新。
 
 输出格式要求：
 - 只输出一个完整 JSON 对象，首个非空白字符必须是 {，最后一个必须是 }。禁止任何解释、Markdown 代码围栏及 <think> / <reasoning> 等思维标签；JSON 字符串内禁止裸换行。
-- 顶层键只能是 "剧情时间"、"移除NPC"、"世界近况"（可选）、"新命运钟"（可选）与各 NPC 正式名（所有 NPC 一律平铺在顶层，不要包在分组数组里）。
+- 顶层键只能是 "剧情时间"、"在场NPC"（可选字符串数组）、"移除NPC"、"世界近况"（可选）、"新命运钟"（可选）与各 NPC 正式名（所有 NPC 一律平铺在顶层，不要包在分组数组里）。
 - "剧情时间" 严格读取自【最新回复】标注时刻（"YYYY-MM-DD HH:mm"，无明确时间可省略，严禁自创超前时间线）。`;
 
 export function getEffectiveSystemPrompt(settings) {
@@ -167,11 +176,11 @@ export function buildUpdateMessages({
   const friction = settings.livingWorld?.worldFriction || "gentle";
   if (friction === "realistic") {
     staticParts.push(
-      "【世界阻力档位：写实】推演 NPC 幕后计划与目标时，允许并鼓励因客观条件、资源不足、时间冲突或他人阻碍出现真实受挫、延期或被迫改道，不要让所有打算都一帆风顺。"
+      "【世界阻力档位：写实】推演 NPC 幕后计划与动机时，允许现实利益博弈（藏半截消息、坐地起价、甩锅、试探套话、因条件/人脉受阻而延期改道）；有私心或立场冲突的角色会在「藏起来的打算」中落成具体行动。"
     );
   } else if (friction === "hardcore") {
     staticParts.push(
-      "【世界阻力档位：硬核】推演 NPC 幕后行动时严格计较资源、伤病、时间窗与外部阻力；计划受阻须付出真实代价或失败，若出现错过即失效的危机或机会窗，可按规则挂入「新命运钟」。"
+      "【世界阻力档位：硬核】推演 NPC 幕后行动时严格计较资源、伤病、利害与外部阻力；对手与算计者会主动布局、套话、向对家递消息、设局或背刺，计划受挫必付代价，错过即失效的危机或背叛可挂入「新命运钟」。"
     );
   }
   const staticMsg = staticParts.length
@@ -389,9 +398,11 @@ export function mergeUpdateResponse(chatState, parsedData, settings, playerName 
 
   const changedNpcs = [];
   const addedNpcs = [];
+  const rawReportedInScene = [];
   const cleanPlayer = String(playerName || "").trim();
 
   // Unwrap accidental container keys (e.g. {"NPC": {"A": {...}, "B": {...}}} or {"在场NPC": [{name:"A",...}]})
+  // Also accept {"在场NPC": ["A", "B"]} as semantic in-scene presence list!
   const wrapperKeys = new Set(["NPC", "npcs", "NPCs", "角色", "在场NPC", "新建NPC", "更新NPC", "characters"]);
   const flatCandidates = [];
   for (const [rawKey, val] of Object.entries(parsedData)) {
@@ -399,6 +410,10 @@ export function mergeUpdateResponse(chatState, parsedData, settings, playerName 
     if (wrapperKeys.has(rawKey)) {
       if (Array.isArray(val)) {
         for (const item of val) {
+          if (typeof item === "string" && item.trim()) {
+            rawReportedInScene.push(item.trim());
+            continue;
+          }
           if (!item || typeof item !== "object") continue;
           const nm = String(item.name || item["名字"] || item["角色名"] || item["姓名"] || "").trim();
           if (nm) flatCandidates.push([nm, item]);
@@ -489,7 +504,16 @@ export function mergeUpdateResponse(chatState, parsedData, settings, playerName 
     }
   }
 
-  return { changedNpcs, addedNpcs };
+  const reportedSet = new Set();
+  for (const rawName of rawReportedInScene) {
+    if (!rawName || (cleanPlayer && rawName === cleanPlayer) || GENERIC_TITLES.has(rawName)) continue;
+    const resolved = findExistingNpcByNameOrAlias(chatState.npcs, rawName) || (chatState.npcs[rawName] ? rawName : "");
+    if (resolved && !isDeceased(chatState, resolved)) {
+      reportedSet.add(resolved);
+    }
+  }
+
+  return { changedNpcs, addedNpcs, reportedInScene: Array.from(reportedSet) };
 }
 
 /**
@@ -558,6 +582,35 @@ export function createNpcLifeEngine(host) {
     return { wbActive, includeNpcTable, depth: settings.worldbook?.injectDepth ?? 3 };
   };
 
+  const applyPromptInjections = async ({ recentText = "", latestUserText = "", isContinue = false } = {}) => {
+    const { includeNpcTable, depth } = computeNativeInjOpts();
+    const stageEnabled = settings.livingWorld?.enabled !== false && settings.livingWorld?.stageInjectEnabled !== false;
+    const stageDepth = settings.livingWorld?.stageInjectDepth ?? 1;
+    if (!settings.enabled) {
+      await host.prompt.setInjection("", depth);
+      await host.prompt.setStageInjection?.("", stageDepth);
+      return { parallelText: "", stageText: "" };
+    }
+    const parallelText = buildMainPromptInjection(chatState, settings, recentText, {
+      includeNpcTable,
+      splitStage: stageEnabled
+    });
+    const playerName = host.chat.getPlayerInfo?.().name || "";
+    const currentFloor = Math.max(0, host.chat.lastMessageId?.() ?? 0);
+    const stageText = stageEnabled
+      ? buildStagePromptInjection(chatState, settings, {
+          recentReply: recentText,
+          latestUserText,
+          currentFloor,
+          playerName,
+          isContinue
+        })
+      : "";
+    await host.prompt.setInjection(parallelText, depth);
+    await host.prompt.setStageInjection?.(stageText, stageDepth);
+    return { parallelText, stageText };
+  };
+
   const persistState = async (floorId = null, shouldSyncWb = true) => {
     if (Number.isSafeInteger(floorId) && floorId >= 0) {
       chatState = saveFloorSnapshot(host, chatState, floorId);
@@ -572,11 +625,114 @@ export function createNpcLifeEngine(host) {
       }
     }
     const recent = host.chat.getRecentAssistantMessages(1)[0]?.message || "";
-    const { includeNpcTable, depth } = computeNativeInjOpts();
-    const inj = buildMainPromptInjection(chatState, settings, recent, { includeNpcTable });
-    await host.prompt.setInjection(inj, depth);
+    const latestUserText = host.chat.getLatestUserMessage?.() || "";
+    await applyPromptInjections({ recentText: recent, latestUserText });
     emitChange();
     return chatState;
+  };
+
+  // --- API Profile Presets ---
+  const saveApiProfile = (rawName = "", existingId = "") => {
+    let savedId = "";
+    updateSettings((s) => {
+      const profiles = Array.isArray(s.apiProfiles) ? [...s.apiProfiles] : [];
+      const targetId = String(existingId || "").trim();
+      const idx = targetId ? profiles.findIndex((p) => p.id === targetId) : -1;
+      const fallbackName = s.api.model || s.api.apiurl || `配置 ${profiles.length + 1}`;
+      const cleanName = String(rawName || (idx >= 0 ? profiles[idx].name : fallbackName)).trim() || fallbackName;
+      if (idx >= 0) {
+        const updated = sanitizeApiProfile({ ...s.api, id: profiles[idx].id, name: cleanName }, idx);
+        profiles[idx] = updated;
+        savedId = updated.id;
+      } else {
+        const fresh = sanitizeApiProfile(
+          { ...s.api, id: `prof_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`, name: cleanName },
+          profiles.length
+        );
+        profiles.push(fresh);
+        savedId = fresh.id;
+      }
+      s.apiProfiles = profiles;
+      s.activeApiProfileId = savedId;
+      return s;
+    });
+    return savedId;
+  };
+
+  const selectApiProfile = (profileId) => {
+    const targetId = String(profileId || "").trim();
+    let found = null;
+    updateSettings((s) => {
+      if (!targetId) {
+        s.activeApiProfileId = "";
+        return s;
+      }
+      const p = (s.apiProfiles || []).find((x) => x.id === targetId);
+      if (!p) return s;
+      found = p;
+      s.activeApiProfileId = p.id;
+      s.api = {
+        apiurl: p.apiurl,
+        key: p.key,
+        model: p.model,
+        direct: p.direct !== false,
+        temperature: p.temperature,
+        maxTokens: p.maxTokens,
+        timeoutSec: p.timeoutSec
+      };
+      return s;
+    });
+    return found;
+  };
+
+  const deleteApiProfile = (profileId) => {
+    const targetId = String(profileId || "").trim();
+    if (!targetId) return false;
+    let removed = false;
+    updateSettings((s) => {
+      const next = (s.apiProfiles || []).filter((p) => {
+        if (p.id === targetId) {
+          removed = true;
+          return false;
+        }
+        return true;
+      });
+      s.apiProfiles = next;
+      if (s.activeApiProfileId === targetId) s.activeApiProfileId = "";
+      return s;
+    });
+    return removed;
+  };
+
+  const pinEncounterNpc = async (name = "") => {
+    const clean = String(name || "").trim();
+    if (!chatState.world.encounterMeta) {
+      chatState.world.encounterMeta = { pinnedNpc: "", blockedNpcs: [], cooldowns: {}, lastInScene: [], secretRepeat: {} };
+    }
+    chatState.world.encounterMeta.pinnedNpc = chatState.world.encounterMeta.pinnedNpc === clean ? "" : clean;
+    if (chatState.world.encounterMeta.pinnedNpc) {
+      chatState.world.encounterMeta.blockedNpcs = (chatState.world.encounterMeta.blockedNpcs || []).filter(
+        (n) => n !== chatState.world.encounterMeta.pinnedNpc
+      );
+    }
+    return await persistState(null, false);
+  };
+
+  const toggleBlockEncounterNpc = async (name = "") => {
+    const clean = String(name || "").trim();
+    if (!clean) return chatState;
+    if (!chatState.world.encounterMeta) {
+      chatState.world.encounterMeta = { pinnedNpc: "", blockedNpcs: [], cooldowns: {}, lastInScene: [], secretRepeat: {} };
+    }
+    const em = chatState.world.encounterMeta;
+    const set = new Set(em.blockedNpcs || []);
+    if (set.has(clean)) set.delete(clean);
+    else {
+      set.add(clean);
+      if (em.pinnedNpc === clean) em.pinnedNpc = "";
+    }
+    em.blockedNpcs = Array.from(set);
+    return await persistState(null, false);
   };
 
   // --- Character CRUD (preserving user's auto-track & manual add/edit/rename workflow) ---
@@ -619,6 +775,20 @@ export function createNpcLifeEngine(host) {
         r.heardBy = r.heardBy.map((n) => (n === oldName ? cleanNew : n));
       }
     }
+    const em = chatState.world.encounterMeta;
+    if (em) {
+      if (em.pinnedNpc === oldName) em.pinnedNpc = cleanNew;
+      if (Array.isArray(em.blockedNpcs)) em.blockedNpcs = em.blockedNpcs.map((n) => (n === oldName ? cleanNew : n));
+      if (Array.isArray(em.lastInScene)) em.lastInScene = em.lastInScene.map((n) => (n === oldName ? cleanNew : n));
+      if (em.cooldowns?.[oldName] != null) {
+        em.cooldowns[cleanNew] = em.cooldowns[oldName];
+        delete em.cooldowns[oldName];
+      }
+      if (em.secretRepeat?.[oldName]) {
+        em.secretRepeat[cleanNew] = em.secretRepeat[oldName];
+        delete em.secretRepeat[oldName];
+      }
+    }
     return await persistState(null, true);
   };
 
@@ -627,6 +797,14 @@ export function createNpcLifeEngine(host) {
     delete chatState.world.deceased[name];
     chatState.world.clocks = chatState.world.clocks.filter((c) => c.npc !== name);
     chatState.world.queue = chatState.world.queue.filter((q) => q.npc !== name);
+    const em = chatState.world.encounterMeta;
+    if (em) {
+      if (em.pinnedNpc === name) em.pinnedNpc = "";
+      if (Array.isArray(em.blockedNpcs)) em.blockedNpcs = em.blockedNpcs.filter((n) => n !== name);
+      if (Array.isArray(em.lastInScene)) em.lastInScene = em.lastInScene.filter((n) => n !== name);
+      delete em.cooldowns?.[name];
+      delete em.secretRepeat?.[name];
+    }
     return await persistState(null, true);
   };
 
@@ -663,11 +841,34 @@ export function createNpcLifeEngine(host) {
 
   const getMainInjectionPreview = () => {
     const recent = host.chat.getRecentAssistantMessages(1)[0]?.message || "";
+    const latestUserText = host.chat.getLatestUserMessage?.() || "";
     const { wbActive, includeNpcTable } = computeNativeInjOpts();
+    const stageEnabled = settings.livingWorld?.enabled !== false && settings.livingWorld?.stageInjectEnabled !== false;
+    const stageDepth = settings.livingWorld?.stageInjectDepth ?? 1;
     const worldbookText = wbActive ? formatWorldbookEntry(chatState, settings) : "";
-    const nativeInjectionText = buildMainPromptInjection(chatState, settings, recent, { includeNpcTable });
-    const totalTokens = estimateTokens(worldbookText) + estimateTokens(nativeInjectionText);
-    return { worldbookText, worldbookActive: wbActive, nativeInjectionText, totalTokens };
+    const nativeInjectionText = buildMainPromptInjection(chatState, settings, recent, {
+      includeNpcTable,
+      splitStage: stageEnabled
+    });
+    const stageInjectionText = stageEnabled
+      ? buildStagePromptInjection(chatState, settings, {
+          recentReply: recent,
+          latestUserText,
+          currentFloor: Math.max(0, host.chat.lastMessageId?.() ?? 0),
+          playerName: host.chat.getPlayerInfo?.().name || ""
+        })
+      : "";
+    const totalTokens =
+      estimateTokens(worldbookText) + estimateTokens(nativeInjectionText) + estimateTokens(stageInjectionText);
+    return {
+      worldbookText,
+      worldbookActive: wbActive,
+      nativeInjectionText,
+      stageInjectionText,
+      stageActive: stageEnabled,
+      stageDepth,
+      totalTokens
+    };
   };
 
   // --- Main Turn Update (called on MESSAGE_RECEIVED or manual button) ---
@@ -713,7 +914,8 @@ export function createNpcLifeEngine(host) {
         const turnKey = `${host.chat.currentChatId()}|${floorId}`;
         budget.reset(turnKey, settings.cost?.maxSubApiCallsPerTurn ?? 3);
 
-        const inSceneNames = detectInSceneNpcs(latestClean, chatState.npcs);
+        const narrativeLatest = extractNarrativeForPresence(latestClean);
+        const inSceneNames = detectInSceneNpcs(narrativeLatest, chatState.npcs);
         const trackedNames = Object.keys(chatState.npcs).filter(
           (n) => chatState.npcs[n]?.tracked !== false && !isDeceased(chatState, n)
         );
@@ -752,7 +954,7 @@ export function createNpcLifeEngine(host) {
           await scanWorldbookForClocks(host, chatState, settings, wbRes.rawEntries, { budget });
         }
 
-        // Prepare full NPC cards for prompt + one-time persona ref attachment
+        // Prepare full NPC cards for prompt + one-time persona ref attachment (strip internal encounter snapshots)
         const promptCards = {};
         let refBudget = 2400;
         const chatId = host.chat.currentChatId();
@@ -760,6 +962,9 @@ export function createNpcLifeEngine(host) {
 
         for (const name of trackedNames) {
           const cardCopy = structuredClone(chatState.npcs[name]);
+          delete cardCopy.lastSeenFloor;
+          delete cardCopy.lastSeenTime;
+          delete cardCopy.leaveSnapshot;
           if (settings.worldbook?.readEnabled && wbRes.rawEntries.length) {
             const rawRef = findNpcPersonaRef(wbRes.rawEntries, name, cardCopy.aliases, includedWb);
             if (rawRef) {
@@ -837,9 +1042,18 @@ export function createNpcLifeEngine(host) {
         chatState.updateCount = (chatState.updateCount || 0) + 1;
         chatState.lastUpdateAt = Date.now();
 
+        const effectiveInScene = merged.reportedInScene?.length
+          ? merged.reportedInScene
+          : detectInSceneNpcs(narrativeLatest, chatState.npcs).filter((n) => !isDeceased(chatState, n));
+
         // Local living-world tick (0 extra API calls)
+        updatePresenceAndSnapshots(chatState, {
+          inSceneNames: effectiveInScene,
+          floorId,
+          storyTime: chatState.storyTime
+        });
         diffuseRumorsLocal(chatState);
-        refreshEncounterQueue(chatState, inSceneNames);
+        refreshEncounterQueue(chatState, effectiveInScene);
 
         await persistState(floorId, true);
         return {
@@ -859,14 +1073,19 @@ export function createNpcLifeEngine(host) {
     return runningUpdate;
   };
 
-  // --- Before Main Generation (single-flight per turn!) ---
-  const handleBeforeGeneration = async () => {
+  // --- Before Main Generation (single-flight & strictly read-only on chatState!) ---
+  const handleBeforeGeneration = async (genOpts = {}) => {
+    if (genOpts.dryRun || genOpts.type === "quiet" || genOpts.type === "impersonate") {
+      return;
+    }
     if (!settings.enabled) {
-      await host.prompt.setInjection("", settings.worldbook?.injectDepth ?? 3);
+      await applyPromptInjections();
       return;
     }
     const lastId = host.chat.lastMessageId();
-    const guardKey = `${host.chat.currentChatId()}|${lastId}`;
+    const latestUserText = host.chat.getLatestUserMessage?.() || "";
+    const genType = String(genOpts.type || "");
+    const guardKey = `${host.chat.currentChatId()}|${lastId}|${genType}|${latestUserText.length}`;
     if (runningBeforeGen && lastGenGuardKey === guardKey) {
       return runningBeforeGen;
     }
@@ -885,9 +1104,11 @@ export function createNpcLifeEngine(host) {
           }
         }
 
-        const { includeNpcTable, depth } = computeNativeInjOpts();
-        const inj = buildMainPromptInjection(chatState, settings, cleanRecent, { includeNpcTable });
-        await host.prompt.setInjection(inj, depth);
+        await applyPromptInjections({
+          recentText: cleanRecent,
+          latestUserText,
+          isContinue: genType === "continue"
+        });
         emitChange();
       } finally {
         runningBeforeGen = null;
@@ -905,8 +1126,8 @@ export function createNpcLifeEngine(host) {
         await syncWorldbook(host, chatState, settings);
       } catch {}
       const recent = host.chat.getRecentAssistantMessages(1)[0]?.message || "";
-      const { includeNpcTable, depth } = computeNativeInjOpts();
-      await host.prompt.setInjection(buildMainPromptInjection(chatState, settings, recent, { includeNpcTable }), depth);
+      const latestUserText = host.chat.getLatestUserMessage?.() || "";
+      await applyPromptInjections({ recentText: recent, latestUserText });
       emitChange();
     }
     return res;
@@ -923,6 +1144,11 @@ export function createNpcLifeEngine(host) {
     reloadForCurrentChat,
     tryLateLegacyMigration,
     updateSettings,
+    saveApiProfile,
+    selectApiProfile,
+    deleteApiProfile,
+    pinEncounterNpc,
+    toggleBlockEncounterNpc,
     persistState,
     addNpc,
     updateNpc,

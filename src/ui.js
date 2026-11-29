@@ -14,13 +14,20 @@ import {
 } from "./api.js";
 import { createClock, isDeceased, reviveOrUndoClock } from "./clocks.js";
 import { getEffectiveSystemPrompt } from "./engine.js";
-import { upsertWorldTrend } from "./livingWorld.js";
-import { detectInSceneNpcs } from "./text.js";
+import { selectBestEncounterCandidate, upsertWorldTrend } from "./livingWorld.js";
+import { detectInSceneNpcs, extractNarrativeForPresence } from "./text.js";
 import { syncWorldbook } from "./worldbook.js";
 
 const POS_ORB_KEY = "npclife_v4_orb_pos";
 const POS_WIN_KEY = "npclife_v4_win_rect";
 const THEME_KEY = "npclife_v4_theme";
+
+const ENCOUNTER_FREQ_LEVELS = [
+  { key: "off", label: "关", desc: "仅手动指定优先偶遇，不自动插队" },
+  { key: "low", label: "低", desc: "约 12~18 回合不规则喘息 · 离场 16 回合重逢 · 按场景筛选合逻辑角色" },
+  { key: "normal", label: "中（推荐）", desc: "约 7~12 回合不规则喘息 · 离场 10 回合重逢 · 兼顾日常与夜访/修罗场" },
+  { key: "high", label: "高", desc: "约 4~7 回合不规则喘息 · 离场 6 回合重逢 · 更常碰撞或切入" }
+];
 
 const GLOBE_SVG = `<svg class="nl4-globe-svg" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
   <defs>
@@ -664,7 +671,7 @@ export function mountUi(host, engine) {
   // Tab 1: Master/Detail Characters + Dedicated Deceased Memorial Archive
   const renderNpcsTab = (settings, chatState) => {
     const recent = host.chat.getRecentAssistantMessages(1)[0]?.message || "";
-    const inScene = new Set(detectInSceneNpcs(recent, chatState.npcs));
+    const inScene = new Set(detectInSceneNpcs(extractNarrativeForPresence(recent), chatState.npcs));
     const godView = settings.livingWorld?.godView === true;
     const allNames = Object.keys(chatState.npcs || {});
     const livingNames = allNames.filter((n) => !isDeceased(chatState, n));
@@ -981,18 +988,70 @@ export function mountUi(host, engine) {
             </div>
           </div>
           <div class="nl4-box">
-            <b>🚶 待触发主动偶遇队列</b>
-            <div class="nl4-list-mini">
-              ${queue.length ? queue.map((q) => `<div><b>${esc(q.npc)}</b>：${esc(q.action)}</div>`).join("") : '<div class="nl4-muted">暂无待触发偶遇</div>'}
-            </div>
+            <b>🚶 偶遇与重逢调度（每轮最多 1 位）</b>
+            ${(() => {
+              const em = w.encounterMeta || {};
+              const blockedSet = new Set(em.blockedNpcs || []);
+              const recent = host.chat.getRecentAssistantMessages(1)[0]?.message || "";
+              const latestUser = host.chat.getLatestUserMessage?.() || "";
+              const inScene = detectInSceneNpcs(extractNarrativeForPresence(recent), chatState.npcs);
+              const previewCand = selectBestEncounterCandidate(chatState, settings, {
+                recentReply: recent,
+                latestUserText: latestUser,
+                inSceneNames: inScene,
+                currentFloor: Math.max(0, host.chat.lastMessageId?.() ?? 0),
+                playerName: host.chat.getPlayerInfo?.().name || ""
+              });
+              const livingTracked = Object.keys(chatState.npcs || {}).filter(
+                (n) => chatState.npcs[n]?.tracked !== false && !isDeceased(chatState, n)
+              );
+              return `
+                <div class="nl4-list-mini">
+                  ${
+                    em.pinnedNpc
+                      ? `<div><span class="nl4-badge nl4-badge-scene">下轮优先</span> <b>${esc(em.pinnedNpc)}</b> <button type="button" class="nl4-btn nl4-btn-sm" data-act="pin-encounter" data-npc="${esc(em.pinnedNpc)}">取消</button></div>`
+                      : ""
+                  }
+                  ${
+                    previewCand
+                      ? `<div><b>当前命中：</b>${esc(previewCand.npc)}（${esc(previewCand.reason)}${previewCand.location ? ` · @${esc(previewCand.location)}` : ""}）</div>`
+                      : '<div class="nl4-muted">当前暂无触发偶遇（可在下方或随剧情自动命中）</div>'
+                  }
+                  ${queue.length ? queue.map((q) => `<div><b>[队列] ${esc(q.npc)}</b>：${esc(q.action)}</div>`).join("") : ""}
+                </div>
+                ${
+                  livingTracked.length
+                    ? `<details style="margin-top:8px">
+                        <summary class="nl4-muted" style="cursor:pointer">🎛️ 手动指定 / 屏蔽偶遇（${livingTracked.length} 名在世角色）</summary>
+                        <div class="nl4-encounter-ctrl">
+                          ${livingTracked
+                            .map((n) => {
+                              const isPin = em.pinnedNpc === n;
+                              const isBlk = blockedSet.has(n);
+                              return `<div class="nl4-encounter-row">
+                                <span><b>${esc(n)}</b> <span class="nl4-muted">${esc(chatState.npcs[n]?.["位置"] || "位置未知")}</span></span>
+                                <span class="nl4-row-gap">
+                                  <button type="button" class="nl4-btn nl4-btn-sm ${isPin ? "nl4-btn-primary" : ""}" data-act="pin-encounter" data-npc="${esc(n)}">${isPin ? "已优先" : "下轮偶遇"}</button>
+                                  <button type="button" class="nl4-btn nl4-btn-sm ${isBlk ? "nl4-btn-danger" : ""}" data-act="block-encounter" data-npc="${esc(n)}">${isBlk ? "已屏蔽" : "暂不偶遇"}</button>
+                                </span>
+                              </div>`;
+                            })
+                            .join("")}
+                        </div>
+                      </details>`
+                    : ""
+                }`;
+            })()}
           </div>
         </div>
       </div>`;
   };
 
-  // Tab 3: Sub-API & Prompt Controls (One-per-row Toggles)
+  // Tab 3: Sub-API & Prompt Controls (One-per-row Toggles + Multi-Profile Presets)
   const renderApiTab = (settings) => {
     const api = settings.api;
+    const profiles = Array.isArray(settings.apiProfiles) ? settings.apiProfiles : [];
+    const activeProfile = profiles.find((p) => p.id === settings.activeApiProfileId) || null;
     const segs = settings.customSegments || [];
 
     const segsHtml = segs.length
@@ -1026,6 +1085,23 @@ export function mountUi(host, engine) {
           <div class="nl4-card-head">
             <h3 class="nl4-h3">🔌 独立副 API（严格隔离，绝不偷调主模型）</h3>
             <button type="button" class="nl4-btn nl4-btn-primary nl4-btn-sm" data-act="test-api" ${busyText ? "disabled" : ""}>一键测试连通</button>
+          </div>
+          <div class="nl4-profile-bar">
+            <select class="nl4-input" data-api-profile-select aria-label="已保存接口配置">
+              <option value="">-- 临时配置 / 选择已存预设（共 ${profiles.length} 套） --</option>
+              ${profiles
+                .map(
+                  (p) =>
+                    `<option value="${esc(p.id)}" ${p.id === settings.activeApiProfileId ? "selected" : ""}>${esc(p.name)}${p.model ? ` (${esc(p.model)})` : ""}</option>`
+                )
+                .join("")}
+            </select>
+            <input class="nl4-input" id="nl4-api-profile-name" value="${esc(activeProfile?.name || "")}" placeholder="配置名称（如：火山-豆包 / DeepSeek）">
+            <div class="nl4-row-gap">
+              <button type="button" class="nl4-btn nl4-btn-sm nl4-btn-primary" data-act="save-api-profile">${activeProfile ? "更新预设" : "保存预设"}</button>
+              ${activeProfile ? '<button type="button" class="nl4-btn nl4-btn-sm" data-act="save-as-api-profile">另存新预设</button>' : ""}
+              ${activeProfile ? `<button type="button" class="nl4-btn nl4-btn-sm nl4-btn-danger" data-act="del-api-profile">删</button>` : ""}
+            </div>
           </div>
           <div class="nl4-form-grid" style="margin-top:10px">
             <label class="nl4-span-2">API 地址（OpenAI 兼容端点，如 https://api.deepseek.com/v1）
@@ -1153,14 +1229,34 @@ export function mountUi(host, engine) {
           <h3 class="nl4-h3">🌍 活世界与命运钟开关</h3>
           <div class="nl4-setting-list" style="margin-top:6px">
             ${renderToggleRow({ title: "启用活世界引擎", desc: "开启防全知知情账本、本地传闻扩散与主动偶遇队列", attrs: 'data-lw="enabled"', checked: lw.enabled })}
-            ${renderToggleRow({ title: "在场 NPC 暗剧本（只演行动不剧透）", desc: "仅把在场角色的「藏起来的打算」以“不抢戏/不泄底/有契机才行动”原则注给主模型（最多 3 人，离场绝不泄露）", attrs: 'data-lw="secretScriptEnabled"', checked: lw.secretScriptEnabled !== false })}
+            ${(() => {
+              const idx = Math.max(
+                0,
+                ENCOUNTER_FREQ_LEVELS.findIndex((x) => x.key === (lw.encounterFrequency || "normal"))
+              );
+              const cur = ENCOUNTER_FREQ_LEVELS[idx] || ENCOUNTER_FREQ_LEVELS[2];
+              return renderControlRow({
+                title: "偶遇与重逢频率",
+                desc: "非固定回合不规则喘息防机械卡点；回家与同地地标照面不受全局冷却限制",
+                controlHtml: `<div class="nl4-slider-wrap">
+                  <input class="nl4-range" type="range" min="0" max="3" step="1" data-lw-freq-slider value="${idx}" aria-label="偶遇与重逢频率">
+                  <div class="nl4-range-ticks">
+                    ${ENCOUNTER_FREQ_LEVELS.map((lv, i) => `<span class="${i === idx ? "active" : ""}">${esc(lv.label.replace("（推荐）", ""))}</span>`).join("")}
+                  </div>
+                  <div class="nl4-muted" id="nl4-freq-desc" style="font-size:11.5px">${esc(cur.label)}：${esc(cur.desc)}</div>
+                </div>`
+              });
+            })()}
+            ${renderToggleRow({ title: "在场 NPC 暗剧本（只演行动不剧透）", desc: "把在场角色的「藏起来的打算」以分步演出、防洗白原则注给主模型（最多 3 人，连续未变自动防复读）", attrs: 'data-lw="secretScriptEnabled"', checked: lw.secretScriptEnabled !== false })}
+            ${renderToggleRow({ title: "启用独立即时演出通道（Depth 1）", desc: "把暗剧本与本轮偶遇放进紧贴玩家输入上方的独立通道，执行力强且严格低于玩家 OOC 指令", attrs: 'data-lw="stageInjectEnabled"', checked: lw.stageInjectEnabled !== false })}
+            ${renderControlRow({ title: "即时演出通道深度 (Depth)", desc: "默认 1（紧贴玩家最新输入上方，既防被长文稀释又让位于 OOC）", controlHtml: `<input class="nl4-input nl4-num" type="number" min="0" max="5" data-lw-depth="stageInjectDepth" value="${esc(lw.stageInjectDepth ?? 1)}">` })}
             ${renderControlRow({
               title: "世界阻力 / 真实度",
-              desc: "柔和几乎 0 额外消耗；写实/硬核让 NPC 在冲突时自然拒绝、提条件，幕后计划也会遇到真实挫折",
+              desc: "柔和几乎 0 额外消耗；写实/硬核让 NPC 按利益算计、拒绝或设局，幕后也会遇真实挫折",
               controlHtml: `<select class="nl4-input nl4-select-sm" data-lw="worldFriction">
                 <option value="gentle" ${(lw.worldFriction || "gentle") === "gentle" ? "selected" : ""}>柔和（默认 · 0 额外消耗）</option>
-                <option value="realistic" ${lw.worldFriction === "realistic" ? "selected" : ""}>写实（推荐 · 合理拒绝与受挫）</option>
-                <option value="hardcore" ${lw.worldFriction === "hardcore" ? "selected" : ""}>硬核（高阻力 · 机会过期不候）</option>
+                <option value="realistic" ${lw.worldFriction === "realistic" ? "selected" : ""}>写实（推荐 · 灰度算计与合理拒绝）</option>
+                <option value="hardcore" ${lw.worldFriction === "hardcore" ? "selected" : ""}>硬核（高阻力 · 主动布局与代价）</option>
               </select>`
             })}
             ${renderToggleRow({ title: "启用轻量「世界近况」（0 额外请求）", desc: "记录封城/天灾/祭典等公共大事并同轮喂给幕后 NPC，保持大环境连贯", attrs: 'data-lw="worldTrendsEnabled"', checked: lw.worldTrendsEnabled !== false })}
@@ -1217,10 +1313,12 @@ export function mountUi(host, engine) {
           <details style="margin-top:10px">
             <summary class="nl4-muted" style="cursor:pointer">👁️ 预览当前注入给主模型的内容（总计约 ${esc(preview.totalTokens)} Token）</summary>
             <div style="margin-top:6px;display:flex;flex-direction:column;gap:6px">
-              <div class="nl4-muted"><b>通道 A · 世界书条目：</b>${preview.worldbookActive ? "已启用" : "未启用（已走通道 B 原生兜底）"}</div>
-              <pre class="nl4-card nl4-pre" style="margin:0;max-height:150px;overflow:auto;font-size:11.5px">${esc(preview.worldbookText || "（当前无世界书条目输出）")}</pre>
-              <div class="nl4-muted"><b>通道 B · 原生直注（Depth ${esc(wb.injectDepth ?? 3)}）：</b></div>
-              <pre class="nl4-card nl4-pre" style="margin:0;max-height:150px;overflow:auto;font-size:11.5px">${esc(preview.nativeInjectionText || "（当前无额外原生注入内容）")}</pre>
+              <div class="nl4-muted"><b>通道 A · 世界书条目：</b>${preview.worldbookActive ? "已启用" : "未启用（已走通道 B1 原生兜底）"}</div>
+              <pre class="nl4-card nl4-pre" style="margin:0;max-height:130px;overflow:auto;font-size:11.5px">${esc(preview.worldbookText || "（当前无世界书条目输出）")}</pre>
+              <div class="nl4-muted"><b>通道 B1 · 背景直注（Depth ${esc(wb.injectDepth ?? 3)}）：</b></div>
+              <pre class="nl4-card nl4-pre" style="margin:0;max-height:130px;overflow:auto;font-size:11.5px">${esc(preview.nativeInjectionText || "（当前无额外背景注入内容）")}</pre>
+              <div class="nl4-muted"><b>通道 B2 · 本轮演出直注（Depth ${esc(preview.stageDepth ?? 1)}${preview.stageActive ? "" : " · 已关闭"}）：</b></div>
+              <pre class="nl4-card nl4-pre" style="margin:0;max-height:130px;overflow:auto;font-size:11.5px">${esc(preview.stageInjectionText || "（当前无在场暗剧本或命中偶遇）")}</pre>
             </div>
           </details>
         </div>
@@ -1544,6 +1642,42 @@ export function mountUi(host, engine) {
       return;
     }
 
+    if (act === "pin-encounter") {
+      const targetNpc = actBtn.dataset.npc || "";
+      await engine.pinEncounterNpc(targetNpc);
+      const nowPinned = engine.getChatState().world?.encounterMeta?.pinnedNpc;
+      notify("success", nowPinned === targetNpc ? `已指定「${targetNpc}」下轮优先偶遇` : "已取消优先偶遇指定");
+      return;
+    }
+
+    if (act === "block-encounter") {
+      const targetNpc = actBtn.dataset.npc || "";
+      await engine.toggleBlockEncounterNpc(targetNpc);
+      const blocked = (engine.getChatState().world?.encounterMeta?.blockedNpcs || []).includes(targetNpc);
+      notify("info", blocked ? `已暂停「${targetNpc}」的自动偶遇` : `已恢复「${targetNpc}」的自动偶遇`);
+      return;
+    }
+
+    if (act === "save-api-profile" || act === "save-as-api-profile") {
+      flushApiInputs();
+      const s = engine.getSettings();
+      const nameInput = panel.querySelector("#nl4-api-profile-name")?.value?.trim() || "";
+      const targetId = act === "save-api-profile" ? s.activeApiProfileId : "";
+      if (!s.api.apiurl && !s.api.model) return notify("warn", "请先填写 API 地址或模型名");
+      const savedId = engine.saveApiProfile(nameInput, targetId);
+      const savedProf = engine.getSettings().apiProfiles?.find((p) => p.id === savedId);
+      notify("success", `已保存接口预设「${savedProf?.name || "新配置"}」`);
+      return;
+    }
+
+    if (act === "del-api-profile") {
+      const id = engine.getSettings().activeApiProfileId;
+      if (!id) return;
+      engine.deleteApiProfile(id);
+      notify("info", "已删除该接口预设");
+      return;
+    }
+
     if (act === "fetch-models") {
       flushApiInputs();
       busyText = "拉取中…";
@@ -1708,8 +1842,17 @@ export function mountUi(host, engine) {
     }
   });
 
-  // Live roster search filter without losing input focus
+  // Live roster search filter & encounter frequency slider preview without losing input focus
   panel.addEventListener("input", (e) => {
+    if (e.target.dataset?.lwFreqSlider != null) {
+      const idx = Math.max(0, Math.min(3, Math.round(Number(e.target.value) || 0)));
+      const cur = ENCOUNTER_FREQ_LEVELS[idx] || ENCOUNTER_FREQ_LEVELS[2];
+      const wrap = e.target.closest(".nl4-slider-wrap");
+      const descEl = wrap?.querySelector("#nl4-freq-desc");
+      if (descEl) descEl.textContent = `${cur.label}：${cur.desc}`;
+      wrap?.querySelectorAll(".nl4-range-ticks span").forEach((sp, i) => sp.classList.toggle("active", i === idx));
+      return;
+    }
     if (e.target.id === "nl4-roster-search") {
       rosterFilter = e.target.value;
       const box = panel.querySelector("#nl4-roster-items");
@@ -1717,7 +1860,7 @@ export function mountUi(host, engine) {
         const chatState = engine.getChatState();
         const settings = engine.getSettings();
         const recent = host.chat.getRecentAssistantMessages(1)[0]?.message || "";
-        const inScene = new Set(detectInSceneNpcs(recent, chatState.npcs));
+        const inScene = new Set(detectInSceneNpcs(extractNarrativeForPresence(recent), chatState.npcs));
         const godView = settings.livingWorld?.godView === true;
         const allNames = Object.keys(chatState.npcs || {});
         const q = rosterFilter.trim().toLowerCase();
@@ -1773,6 +1916,38 @@ export function mountUi(host, engine) {
         s[k] = Math.max(1, Math.min(6, Math.round(Number(el.value) || 2)));
         return s;
       });
+      return;
+    }
+    if (el.dataset.apiProfileSelect != null) {
+      fetchedModels = [];
+      const profId = el.value;
+      if (!profId) {
+        engine.selectApiProfile("");
+        notify("info", "已切回未绑定预设的临时编辑状态");
+      } else {
+        const picked = engine.selectApiProfile(profId);
+        if (picked) notify("success", `已切换至预设「${picked.name}」`);
+      }
+      return;
+    }
+    if (el.dataset.lwFreqSlider != null) {
+      const idx = Math.max(0, Math.min(3, Math.round(Number(el.value) || 0)));
+      const picked = ENCOUNTER_FREQ_LEVELS[idx] || ENCOUNTER_FREQ_LEVELS[2];
+      engine.updateSettings((s) => {
+        s.livingWorld.encounterFrequency = picked.key;
+        return s;
+      });
+      await engine.persistState(null, false).catch(() => {});
+      return;
+    }
+    if (el.dataset.lwDepth) {
+      const k = el.dataset.lwDepth;
+      updateSettingsSilently((s) => {
+        const val = Number(el.value);
+        s.livingWorld[k] = Number.isFinite(val) ? Math.max(0, Math.min(5, Math.round(val))) : 1;
+        return s;
+      });
+      await engine.persistState(null, false).catch(() => {});
       return;
     }
     if (el.dataset.lw) {

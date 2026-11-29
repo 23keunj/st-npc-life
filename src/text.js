@@ -86,7 +86,7 @@ export function cleanReplyText(text, replyCharCap = 0) {
   let out = String(text || "");
   out = out
     .replace(
-      /<\s*(think_nya|think|thinking|thought|reasoning|npc_life_parallel)(?=[\s>/])[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi,
+      /<\s*(think_nya|think|thinking|thought|reasoning|npc_life_parallel|npc_life_stage)(?=[\s>/])[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi,
       ""
     )
     .replace(/\n{3,}/g, "\n\n")
@@ -99,6 +99,115 @@ export function cleanReplyText(text, replyCharCap = 0) {
   const head = Math.floor(limit * 0.35);
   const tail = Math.floor(limit * 0.65);
   return `${out.slice(0, head).trimEnd()}\n…[中间段落已省略]…\n${out.slice(out.length - tail).trimStart()}`;
+}
+
+/**
+ * Strip status bars, details, code blocks, and HTML comments for local in-scene & location detection
+ * so character cards listed inside <status>/<状态栏>/<details> never cause false-positive presence.
+ */
+export function extractNarrativeForPresence(text) {
+  let out = cleanReplyText(text, 0);
+  if (!out) return "";
+  out = out
+    .replace(
+      /<\s*(status|状态栏|details|summary|hud|panel)(?=[\s>/])[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi,
+      ""
+    )
+    .replace(/```[\s\S]*?```/g, "")
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return out;
+}
+
+export function detectExplicitOoc(text) {
+  const s = String(text || "");
+  if (!s.trim()) return false;
+  return /(\(\s*ooc\b|（\s*ooc\b|\[\s*ooc\b|【\s*ooc\b|(?:^|\n)\s*ooc\s*[:：])/i.test(s);
+}
+
+const LOC_SUFFIX_RE =
+  /(?:大门口|正门口|后门口|门口|门外|门前|里面|内部|旁边|附近|周边|大厅|大堂|广场|一楼|二楼|三楼|楼上|楼下|室内|室外|屋外|屋内|外头|里头|里|外|内|处)$/u;
+
+/**
+ * Strip trailing spatial qualifiers so e.g. "图书馆门口" can still match "图书馆".
+ */
+export function normalizeLocationCore(loc) {
+  let s = String(loc || "").trim();
+  if (s.length < 3) return s;
+  for (let i = 0; i < 2; i++) {
+    const stripped = s.replace(LOC_SUFFIX_RE, "").trim();
+    if (stripped.length >= 2 && stripped !== s) s = stripped;
+    else break;
+  }
+  return s;
+}
+
+const OWNERLESS_LOCATIONS = new Set([
+  "房间", "屋内", "室内", "室外", "屋外", "路上", "路边", "走廊", "楼道",
+  "门口", "附近", "这里", "那里", "原处", "某处", "床上", "浴室", "洗手间",
+  "厕所", "外面", "里面", "街上", "街道"
+]);
+
+const HOME_LOC_RE = /(家里|家中|客厅|厨房|玄关|卧室|公寓|宿舍|家门口|住宅|屋里)/;
+const HOMECOMING_ACTION_RE = /(回家|到家|回到家|推开家门|进家门|回公寓|回宿舍|回到公寓|回到宿舍|回到客厅|回到卧室|回卧室|进客厅)/;
+const COHABIT_ANCHOR_RE = /(同居|共住|妻子|太太|老婆|丈夫|老公|未婚妻|室友|合租|女仆|管家|妹妹|姐姐|弟弟|哥哥|家人|住在一起|同住)/;
+
+/**
+ * Match NPC location against recent narrative tail + player's latest input using ownership clarity:
+ * 1) Ownerless generic words never match;
+ * 2) Residence words distinguish shared/player home vs other-person home;
+ * 3) Named landmarks use fuzzy core matching.
+ */
+export function matchNpcLocationCollision(npcName, card, recentNarrative = "", latestUserText = "", playerName = "") {
+  const loc = String(card?.["位置"] || "").trim();
+  if (!loc || loc.length < 2) return { matched: false, kind: null, location: "" };
+  const core = normalizeLocationCore(loc);
+  if (OWNERLESS_LOCATIONS.has(loc) || OWNERLESS_LOCATIONS.has(core)) {
+    return { matched: false, kind: null, location: "" };
+  }
+
+  const narrTail = extractNarrativeForPresence(recentNarrative).slice(-450);
+  const focusText = [narrTail, String(latestUserText || "").trim()].filter(Boolean).join("\n");
+  if (!focusText) return { matched: false, kind: null, location: "" };
+
+  if (HOME_LOC_RE.test(loc)) {
+    const cleanPlayer = String(playerName || "").trim();
+    const playerHomeOwned =
+      /主角|同居|共同|共住|一起住/.test(loc) ||
+      (cleanPlayer.length >= 2 && loc.includes(cleanPlayer));
+    const cohabitAnchor = COHABIT_ANCHOR_RE.test(String(card?.["身份锚点"] || ""));
+    const explicitOtherOwner = Boolean(
+      (npcName && loc.includes(npcName)) ||
+        /自家|她家|他家/.test(loc) ||
+        (!playerHomeOwned && /[\u4e00-\u9fff]{1,4}(?:家|府|宅|宿舍|公寓)/.test(loc) && !/^(?:我|咱|主角)/.test(loc))
+    );
+
+    if (playerHomeOwned || (cohabitAnchor && !explicitOtherOwner)) {
+      if (HOMECOMING_ACTION_RE.test(focusText) || (core.length >= 3 && focusText.includes(core))) {
+        return { matched: true, kind: "homecoming", location: loc };
+      }
+      return { matched: false, kind: null, location: "" };
+    }
+
+    if (explicitOtherOwner) {
+      const ownerPrefixMatch = loc.match(/([\u4e00-\u9fff]{1,4}(?:家|府|宅|宿舍|公寓))/);
+      const ownerPlace = ownerPrefixMatch ? ownerPrefixMatch[1] : "";
+      if (
+        focusText.includes(loc) ||
+        (core.length >= 3 && focusText.includes(core)) ||
+        (ownerPlace.length >= 3 && focusText.includes(ownerPlace))
+      ) {
+        return { matched: true, kind: "same_place", location: loc };
+      }
+    }
+    return { matched: false, kind: null, location: "" };
+  }
+
+  if (core.length >= 2 && !OWNERLESS_LOCATIONS.has(core) && (focusText.includes(loc) || focusText.includes(core))) {
+    return { matched: true, kind: "same_place", location: loc };
+  }
+  return { matched: false, kind: null, location: "" };
 }
 
 /**

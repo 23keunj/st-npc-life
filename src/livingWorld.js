@@ -1,7 +1,14 @@
 import { KEYS, MAX_QUEUE, MAX_RUMORS, MAX_TERMINAL_LEDGER, MAX_WORLD_TRENDS } from "./constants.js";
 import { callSubApi, parseJsonRobust } from "./api.js";
 import { buildClockMainDirectives, isDeceased } from "./clocks.js";
-import { detectInSceneNpcs } from "./text.js";
+import {
+  detectExplicitOoc,
+  detectInSceneNpcs,
+  extractNarrativeForPresence,
+  fastHash,
+  matchNpcLocationCollision,
+  parseElapsedDays
+} from "./text.js";
 import { formatWorldbookEntry } from "./worldbook.js";
 
 /**
@@ -93,14 +100,169 @@ export function diffuseRumorsLocal(chatState) {
   return propagated;
 }
 
+function ensureEncounterMeta(chatState) {
+  if (!chatState.world || typeof chatState.world !== "object") chatState.world = {};
+  if (!chatState.world.encounterMeta || typeof chatState.world.encounterMeta !== "object") {
+    chatState.world.encounterMeta = {
+      pinnedNpc: "",
+      blockedNpcs: [],
+      cooldowns: {},
+      lastInScene: [],
+      secretRepeat: {},
+      lastGlobalEncounterFloor: -1
+    };
+  }
+  const em = chatState.world.encounterMeta;
+  if (!Array.isArray(em.blockedNpcs)) em.blockedNpcs = [];
+  if (!em.cooldowns || typeof em.cooldowns !== "object") em.cooldowns = {};
+  if (!Array.isArray(em.lastInScene)) em.lastInScene = [];
+  if (!em.secretRepeat || typeof em.secretRepeat !== "object") em.secretRepeat = {};
+  if (!Number.isSafeInteger(Number(em.lastGlobalEncounterFloor))) em.lastGlobalEncounterFloor = -1;
+  return em;
+}
+
+function buildLeaveSnapshot(card, floorId, storyTime) {
+  const unfinishedCount = Array.isArray(card["未完成事项"])
+    ? card["未完成事项"].filter((x) => x && x["状态"] === "进行中").length
+    : 0;
+  return {
+    floor: Number.isSafeInteger(Number(floorId)) ? Number(floorId) : -1,
+    storyTime: String(storyTime || "").trim(),
+    位置: String(card["位置"] || "").trim(),
+    当前状态: String(card["当前状态"] || "").trim(),
+    "衣物/随身物": String(card["衣物/随身物"] || "").trim(),
+    "伤势/体力": String(card["伤势/体力"] || "").trim(),
+    未完成数: unfinishedCount
+  };
+}
+
 /**
- * Update encounter/approach queue cleanly (excluding deceased NPCs, deduping planned actions).
+ * Update lastSeenFloor, lastSeenTime, leaveSnapshot, cooldowns, and secretRepeat.
+ * MUST ONLY be called from runUpdateTurn (never from read-only handleBeforeGeneration) so rollbacks stay clean.
+ */
+export function updatePresenceAndSnapshots(chatState, { inSceneNames = [], floorId = 0, storyTime = "" } = {}) {
+  const meta = ensureEncounterMeta(chatState);
+  const prevInSceneSet = new Set(meta.lastInScene || []);
+  const inSceneSet = new Set(inSceneNames);
+  const safeFloor = Number.isSafeInteger(Number(floorId)) ? Number(floorId) : 0;
+  const curTime = String(storyTime || chatState.storyTime || "").trim();
+
+  let anyNewArrival = false;
+  for (const [name, card] of Object.entries(chatState.npcs || {})) {
+    if (!card || card.tracked === false || isDeceased(chatState, name)) continue;
+    if (inSceneSet.has(name)) {
+      if (!prevInSceneSet.has(name) && (prevInSceneSet.size > 0 || safeFloor >= 2)) {
+        anyNewArrival = true;
+      }
+      card.lastSeenFloor = safeFloor;
+      if (curTime) card.lastSeenTime = curTime;
+      card.leaveSnapshot = buildLeaveSnapshot(card, safeFloor, curTime);
+      meta.cooldowns[name] = safeFloor;
+      if (meta.pinnedNpc === name) meta.pinnedNpc = "";
+
+      const plan = String(card["藏起来的打算"] || "").trim();
+      if (!plan || /^(无|没有|暂无|已清空|已解决)$/i.test(plan)) {
+        delete meta.secretRepeat[name];
+      } else {
+        const h = fastHash(plan);
+        const prev = meta.secretRepeat[name];
+        meta.secretRepeat[name] = prev && prev.hash === h ? { hash: h, count: prev.count + 1 } : { hash: h, count: 1 };
+      }
+    } else {
+      if (!card.leaveSnapshot) {
+        card.leaveSnapshot = buildLeaveSnapshot(card, safeFloor, curTime);
+      }
+      delete meta.secretRepeat[name];
+    }
+  }
+  if (anyNewArrival) {
+    meta.lastGlobalEncounterFloor = safeFloor;
+  }
+  meta.lastInScene = Array.from(inSceneSet);
+  return meta;
+}
+
+/**
+ * Build a spoiler-free reunion delta summary comparing current card against leaveSnapshot.
+ */
+export function buildReunionDeltaSummary(chatState, name, currentFloor = 0) {
+  const card = chatState?.npcs?.[name];
+  if (!card) return null;
+  const snap = card.leaveSnapshot || {};
+  const lastFloor = Number.isFinite(Number(card.lastSeenFloor))
+    ? Number(card.lastSeenFloor)
+    : Number.isFinite(Number(snap.floor)) && snap.floor >= 0
+      ? Number(snap.floor)
+      : null;
+  const floorsGap = lastFloor != null && currentFloor > lastFloor ? currentFloor - lastFloor : 0;
+  const lastTime = String(card.lastSeenTime || snap.storyTime || "").trim();
+  const daysGap = lastTime && chatState.storyTime ? parseElapsedDays(lastTime, chatState.storyTime, "") : 0;
+  const hasGap = daysGap >= 1 || floorsGap >= 2;
+
+  const gapParts = [];
+  if (daysGap >= 1) gapParts.push(`距上次见面已过 ${daysGap} 天`);
+  if (floorsGap >= 2) gapParts.push(`已隔 ${floorsGap} 轮`);
+  const gapLabel = gapParts.join(" / ");
+
+  const lines = [];
+  const curInjury = String(card["伤势/体力"] || "").trim();
+  const prevInjury = String(snap["伤势/体力"] || "").trim();
+  if (curInjury && curInjury !== prevInjury) {
+    lines.push(`伤势/体力变化：${curInjury}`);
+  } else if (!curInjury && prevInjury) {
+    lines.push(`伤势变化：原有「${prevInjury}」已见好转`);
+  }
+
+  const curCloth = String(card["衣物/随身物"] || "").trim();
+  const prevCloth = String(snap["衣物/随身物"] || "").trim();
+  if (curCloth && curCloth !== prevCloth) {
+    lines.push(`衣着/随身物变化：${curCloth}`);
+  }
+
+  const curState = String(card["当前状态"] || "").trim();
+  const prevState = String(snap["当前状态"] || "").trim();
+  if (curState && curState !== prevState) {
+    lines.push(`神态反差：${curState}`);
+  }
+
+  const curDoing = String(card["当前在做"] || "").trim();
+  if (curDoing) lines.push(`此刻正在：${curDoing}`);
+
+  const lastEvent = String(card["近期关键事件"] || "")
+    .trim()
+    .split(/\n+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .pop();
+  if (lastEvent) lines.push(`近期经历：${lastEvent}`);
+
+  const activePromise = (Array.isArray(card["未完成事项"]) ? card["未完成事项"] : []).find(
+    (x) => x && x["状态"] === "进行中" && x["内容"]
+  );
+  if (activePromise) lines.push(`牵挂约定：${activePromise["内容"]}`);
+
+  const rumors = (chatState.world?.ledger?.knows || []).filter(
+    (k) => k && k.npc === name && k.source === "rumor" && k.status !== "done" && k.fact
+  );
+  if (rumors.length) {
+    lines.push(`听闻风声：${rumors[rumors.length - 1].fact}`);
+  }
+
+  const compactBody = lines.slice(0, 4).join("；");
+  const compactText = [gapLabel ? `[${gapLabel}]` : "", compactBody].filter(Boolean).join(" ");
+  return { hasGap, daysGap, floorsGap, gapLabel, lines, compactText };
+}
+
+/**
+ * Update encounter/approach queue cleanly (excluding deceased, blocked, and deduping planned actions).
  */
 export function refreshEncounterQueue(chatState, inSceneNames = []) {
+  const meta = ensureEncounterMeta(chatState);
+  const blockedSet = new Set(meta.blockedNpcs || []);
   const inSceneSet = new Set(inSceneNames);
   const queue = (chatState.world.queue || []).filter((q) => {
     if (!q || !q.npc) return false;
-    if (isDeceased(chatState, q.npc)) return false;
+    if (isDeceased(chatState, q.npc) || blockedSet.has(q.npc)) return false;
     // Mark delivered if NPC just entered the scene
     if (inSceneSet.has(q.npc) && q.status === "pending") {
       q.status = "delivered";
@@ -108,24 +270,388 @@ export function refreshEncounterQueue(chatState, inSceneNames = []) {
     return q.status === "pending";
   });
 
-  // Promote NPC's "接下来想做" if it clearly intends to seek out the player
-  const seekRe = /(去找|联系|拜访|送去|告知|找主角|找你|见面|登门)/;
+  // Promote NPC's "接下来想做" or active promise if it clearly intends to seek/greet the player
+  const seekRe = /(去找|联系|拜访|送去|告知|找主角|找你|见面|登门|等主角|等你|迎接|守在门口)/;
+  const promiseSeekRe = /(找|送|交|见|约|等|归还|交付|赴约)/;
   for (const [name, card] of Object.entries(chatState.npcs || {})) {
-    if (!card || card.tracked === false || isDeceased(chatState, name) || inSceneSet.has(name)) continue;
+    if (!card || card.tracked === false || isDeceased(chatState, name) || inSceneSet.has(name) || blockedSet.has(name)) {
+      continue;
+    }
     const nextPlan = String(card["接下来想做"] || "").trim();
-    if (!nextPlan || !seekRe.test(nextPlan)) continue;
-    if (queue.some((q) => q.npc === name && q.action === nextPlan)) continue;
-    queue.push({
-      id: `q_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
-      npc: name,
-      action: nextPlan,
-      status: "pending",
-      createdAt: Date.now()
-    });
+    if (nextPlan && seekRe.test(nextPlan)) {
+      if (!queue.some((q) => q.npc === name && q.action === nextPlan)) {
+        queue.push({
+          id: `q_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+          npc: name,
+          action: nextPlan,
+          status: "pending",
+          createdAt: Date.now()
+        });
+      }
+      continue;
+    }
+    const activePromise = (Array.isArray(card["未完成事项"]) ? card["未完成事项"] : []).find(
+      (x) => x && x["状态"] === "进行中" && x["内容"] && promiseSeekRe.test(String(x["内容"]))
+    );
+    if (activePromise) {
+      const actionText = `兑现约定：${String(activePromise["内容"]).trim()}`;
+      if (!queue.some((q) => q.npc === name && q.action === actionText)) {
+        queue.push({
+          id: `q_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+          npc: name,
+          action: actionText,
+          status: "pending",
+          createdAt: Date.now()
+        });
+      }
+    }
   }
 
   chatState.world.queue = queue.slice(-MAX_QUEUE);
   return chatState.world.queue;
+}
+
+// Calibrated for SillyTavern where 1 conversational turn = 2 floor IDs (user + assistant)
+const ENCOUNTER_FREQ_CFG = {
+  low: {
+    minLeaveFloors: 6,
+    longAwayFloors: 32,
+    longAwayDays: 5,
+    cooldownFloors: 40,
+    globalMinFloors: 24,
+    globalMaxFloors: 36
+  },
+  normal: {
+    minLeaveFloors: 4,
+    longAwayFloors: 20,
+    longAwayDays: 3,
+    cooldownFloors: 28,
+    globalMinFloors: 14,
+    globalMaxFloors: 24
+  },
+  high: {
+    minLeaveFloors: 2,
+    longAwayFloors: 12,
+    longAwayDays: 2,
+    cooldownFloors: 16,
+    globalMinFloors: 8,
+    globalMaxFloors: 14
+  }
+};
+
+/**
+ * Compute a deterministic yet organically jittered global encounter cooldown gap in floors.
+ * Deterministic for Swipes on the same floor, while varying naturally across encounter cycles.
+ */
+export function computeGlobalEncounterGap(meta, cfg, seedSalt = "") {
+  const minG = Math.max(0, Number(cfg?.globalMinFloors) || 0);
+  const maxG = Math.max(minG, Number(cfg?.globalMaxFloors) || minG);
+  const span = maxG - minG + 1;
+  if (span <= 1) return minG;
+  const seed = `${meta?.lastGlobalEncounterFloor ?? -1}|${minG}|${maxG}|${seedSalt}`;
+  const num = parseInt(fastHash(seed), 36);
+  return minG + (Number.isFinite(num) ? Math.abs(num) % span : 0);
+}
+
+const BUSY_OR_UNREACHABLE_RE = /(睡眠|熟睡|昏迷|被囚|软禁|关押|失联|远航|闭关|出差|出国|外地|千里之外|洗澡|沐浴|卧室休息)/;
+const INTIMATE_OR_SLEEP_RE =
+  /(洗澡|沐浴|泡澡|换衣|更衣|脱衣|睡觉|入睡|熟睡|上床|亲吻|拥吻|做爱|温存|缠绵|激情|锁门|反锁)/;
+const HIGH_TENSION_RE =
+  /(激战|搏杀|死斗|刀剑相向|枪战|交火|潜行|埋伏|躲藏|审讯|逼供|昏迷|濒死|密室|闭关)/;
+const DOOR_LOCKED_RE = /(反锁|锁上门|锁死|插上门栓|锁门)/;
+const DISTANT_LOC_RE = /(出国|外地|出差|千里之外|国外|海外|边境|异国)/;
+const COHABIT_PRIVATE_ANCHOR_RE =
+  /(同居|共住|妻子|太太|老婆|丈夫|老公|未婚妻|伴侣|恋人|女友|男友|室友|合租|女仆|管家|妹妹|姐姐|弟弟|哥哥|家人)/;
+const PRIVATE_MOTIVE_RE =
+  /(夜访|半夜|深夜|偷溜|敲门|查岗|盯梢|跟踪|监视|嫉妒|吃醋|占有|怀疑|去房间|去卧室|找进房|摸进)/;
+const CRISIS_MOTIVE_RE = /(救|援|埋伏|偷袭|跟踪|盯梢|赶来|支援|背叛|截杀|增援|解围|接应)/;
+const OPEN_TRANSITION_RE =
+  /(出门|走在|街上|路上|路过|前往|逛|茶楼|酒馆|商场|咖啡|公园|大厅|走廊|车站|食堂|集市|市集|散步|买|办事|离开|下楼|转场|次日|第二天|清晨|午后|傍晚)/;
+const ACTIVE_PUBLIC_RE = /(走|逛|买|喝|吃|办|送|等|找|谈|查|巡|路过|外出|出门|采买|打听)/;
+const DOMAIN_KEYWORDS = [
+  "城北", "城南", "城东", "城西", "医院", "药铺", "医馆", "公司", "学校", "校园", "教室",
+  "图书馆", "酒馆", "茶楼", "客栈", "咖啡", "酒吧", "商场", "集市", "市场", "夜市", "码头",
+  "车站", "机场", "地铁", "警局", "衙门", "官府", "商行", "宗门", "教会", "实验室", "案件",
+  "调查", "账本", "合同", "货船", "宴会", "拍卖", "比赛", "考试", "秘密", "情报", "债务", "帮派"
+];
+
+/**
+ * Classify the current scene beat so encounters screen for character eligibility instead of blanket-blocking.
+ */
+export function classifySceneContext(recentReply = "", latestUserText = "", inSceneNames = []) {
+  const focusText = [extractNarrativeForPresence(recentReply).slice(-450), String(latestUserText || "").trim()]
+    .filter(Boolean)
+    .join("\n");
+  const doorLocked = Boolean(focusText && DOOR_LOCKED_RE.test(focusText));
+
+  if (Array.isArray(inSceneNames) && inSceneNames.length >= 3) {
+    return { mode: "crowded", doorLocked, focusText };
+  }
+  if (focusText && INTIMATE_OR_SLEEP_RE.test(focusText)) {
+    return { mode: "intimate_or_sleep", doorLocked, focusText };
+  }
+  if (focusText && HIGH_TENSION_RE.test(focusText)) {
+    return { mode: "high_tension", doorLocked, focusText };
+  }
+  return { mode: "open", doorLocked, focusText };
+}
+
+/**
+ * Score how naturally an off-stage NPC fits the current story beat & scene development.
+ */
+export function scoreNpcSceneFit(chatState, name, card, { focusText = "", inSceneNames = [] } = {}) {
+  if (!card || typeof card !== "object") return { score: 0, reasons: [] };
+  const activePromises = (Array.isArray(card["未完成事项"]) ? card["未完成事项"] : [])
+    .filter((x) => x && x["状态"] === "进行中" && x["内容"])
+    .map((x) => String(x["内容"]).trim())
+    .join(" ");
+  const cardBlob = [
+    card["位置"],
+    card["身份锚点"],
+    card["当前目标"],
+    card["接下来想做"],
+    card["近期关键事件"],
+    card["心事"],
+    activePromises
+  ]
+    .map((s) => String(s || "").trim())
+    .filter(Boolean)
+    .join(" ");
+
+  let score = 0;
+  const reasons = [];
+
+  const sharedPeer = (inSceneNames || []).find((n) => n && n !== name && cardBlob.includes(n));
+  if (sharedPeer) {
+    score += 8;
+    reasons.push(`与在场的${sharedPeer}有关联`);
+  }
+
+  if (focusText && cardBlob) {
+    const sharedDomain = DOMAIN_KEYWORDS.find((kw) => focusText.includes(kw) && cardBlob.includes(kw));
+    if (sharedDomain) {
+      score += 6;
+      reasons.push(`同涉「${sharedDomain}」线索`);
+    }
+  }
+
+  if (focusText && OPEN_TRANSITION_RE.test(focusText)) {
+    score += 3;
+    reasons.push("当前处于出行/转场空隙");
+  }
+
+  const moveBlob = `${card["当前在做"] || ""} ${card["接下来想做"] || ""}`;
+  if (ACTIVE_PUBLIC_RE.test(moveBlob)) {
+    score += 2;
+    if (!reasons.length) reasons.push("正外出或奔走办事");
+  }
+
+  return { score, reasons, cardBlob };
+}
+
+/**
+ * Screen whether an off-stage NPC has logical eligibility to enter the current scene context.
+ */
+export function checkNpcSceneEligibility(chatState, name, card, sceneCtx, { inSceneNames = [], playerName = "" } = {}) {
+  if (!card || typeof card !== "object" || !sceneCtx) {
+    return { eligible: false, score: 0, tag: "", reason: "" };
+  }
+  if (sceneCtx.mode === "crowded") {
+    return { eligible: false, score: 0, tag: "", reason: "" };
+  }
+
+  const fit = scoreNpcSceneFit(chatState, name, card, {
+    focusText: sceneCtx.focusText,
+    inSceneNames
+  });
+
+  if (sceneCtx.mode === "intimate_or_sleep") {
+    const loc = String(card["位置"] || "").trim();
+    const anchor = String(card["身份锚点"] || "").trim();
+    const cleanPlayer = String(playerName || "").trim();
+    const isSharedHome =
+      !DISTANT_LOC_RE.test(loc) &&
+      Boolean(
+        /主角|同居|共同|共住|一起住/.test(loc) ||
+          (cleanPlayer.length >= 2 && loc.includes(cleanPlayer)) ||
+          COHABIT_PRIVATE_ANCHOR_RE.test(anchor)
+      );
+    const hasPrivateMotive = PRIVATE_MOTIVE_RE.test(
+      `${card["藏起来的打算"] || ""} ${card["接下来想做"] || ""} ${card["心事"] || ""}`
+    );
+    const hasInSceneTie = (inSceneNames || []).some((n) => n && n !== name && fit.cardBlob.includes(n));
+
+    if (hasInSceneTie) {
+      return {
+        eligible: true,
+        score: fit.score + 12,
+        tag: "dramatic",
+        reason: fit.reasons[0] ? `${fit.reasons[0]}（修罗场契机）` : "与在场对象有关联（修罗场契机）"
+      };
+    }
+    if (isSharedHome || hasPrivateMotive) {
+      return {
+        eligible: true,
+        score: fit.score + 10,
+        tag: "dramatic",
+        reason: isSharedHome ? "同住/伴侣夜访或折返契机" : "暗藏夜访或查岗意图"
+      };
+    }
+    return { eligible: false, score: 0, tag: "", reason: "" };
+  }
+
+  if (sceneCtx.mode === "high_tension") {
+    const hasCrisisMotive = CRISIS_MOTIVE_RE.test(`${card["藏起来的打算"] || ""} ${card["接下来想做"] || ""}`);
+    if (fit.score >= 6 || hasCrisisMotive) {
+      return {
+        eligible: true,
+        score: fit.score + 6,
+        tag: "crisis",
+        reason: fit.reasons[0] || "与当前危局相关，可能增援或搅局"
+      };
+    }
+    return { eligible: false, score: 0, tag: "", reason: "" };
+  }
+
+  return {
+    eligible: true,
+    score: fit.score,
+    tag: "",
+    reason: fit.reasons[0] || ""
+  };
+}
+
+/**
+ * Select at most ONE natural encounter candidate with cooldowns & scene-aware eligibility screening.
+ * Priority: 1) Manual pinnedNpc -> 2) Homecoming / same-place collision -> 3) Pending approach queue -> 4) Long-away reunion.
+ */
+export function selectBestEncounterCandidate(
+  chatState,
+  settings,
+  { recentReply = "", latestUserText = "", inSceneNames = [], currentFloor = 0, playerName = "" } = {}
+) {
+  const meta = ensureEncounterMeta(chatState);
+  const blockedSet = new Set(meta.blockedNpcs || []);
+  const inSceneSet = new Set(inSceneNames);
+  const freq = settings?.livingWorld?.encounterFrequency || "normal";
+  const safeFloor = Number.isFinite(Number(currentFloor)) ? Number(currentFloor) : 0;
+
+  const isEligible = (name) => {
+    const card = chatState?.npcs?.[name];
+    return Boolean(card && card.tracked !== false && !isDeceased(chatState, name) && !inSceneSet.has(name) && !blockedSet.has(name));
+  };
+
+  if (meta.pinnedNpc && isEligible(meta.pinnedNpc)) {
+    const card = chatState.npcs[meta.pinnedNpc];
+    return {
+      npc: meta.pinnedNpc,
+      kind: "pinned",
+      reason: "已设为下轮优先偶遇",
+      location: String(card["位置"] || "").trim(),
+      reunion: buildReunionDeltaSummary(chatState, meta.pinnedNpc, safeFloor)
+    };
+  }
+
+  if (freq === "off") return null;
+  const cfg = ENCOUNTER_FREQ_CFG[freq] || ENCOUNTER_FREQ_CFG.normal;
+
+  const passesCooldown = (name, minLeaveOverride = null) => {
+    const lastCd = meta.cooldowns?.[name];
+    if (lastCd != null && safeFloor - lastCd < cfg.cooldownFloors) return false;
+    const card = chatState.npcs?.[name];
+    if (card?.lastSeenFloor != null) {
+      const reqLeave = minLeaveOverride != null ? minLeaveOverride : cfg.minLeaveFloors;
+      if (safeFloor - card.lastSeenFloor < reqLeave) return false;
+    }
+    return true;
+  };
+
+  // 2. Ownership-aware location collision (high-causality direct pass-through; homecoming prioritized over same_place)
+  let samePlaceHit = null;
+  for (const [name, card] of Object.entries(chatState.npcs || {})) {
+    if (!isEligible(name)) continue;
+    const col = matchNpcLocationCollision(name, card, recentReply, latestUserText, playerName);
+    if (!col.matched) continue;
+    const minLeave = col.kind === "homecoming" ? 1 : cfg.minLeaveFloors;
+    if (!passesCooldown(name, minLeave)) continue;
+    const cand = {
+      npc: name,
+      kind: col.kind,
+      reason: col.kind === "homecoming" ? "回家照面" : "同地擦肩",
+      location: col.location,
+      reunion: buildReunionDeltaSummary(chatState, name, safeFloor)
+    };
+    if (col.kind === "homecoming") return cand;
+    if (!samePlaceHit) samePlaceHit = cand;
+  }
+  if (samePlaceHit) return samePlaceHit;
+
+  // Scene classification & eligibility screening (never blanket-block sleep/intimate; screen unrelated NPCs out!)
+  const sceneCtx = classifySceneContext(recentReply, latestUserText, inSceneNames);
+  if (sceneCtx.mode === "crowded") return null;
+
+  // Enforce jittered global encounter cooldown before passive approach / reunion encounters
+  if (meta.lastGlobalEncounterFloor >= 0) {
+    const salt = chatState.storyTime || String(Object.keys(chatState.npcs || {}).length);
+    const neededGap = computeGlobalEncounterGap(meta, cfg, salt);
+    if (safeFloor - meta.lastGlobalEncounterFloor < neededGap) {
+      return null;
+    }
+  }
+
+  // 3. Pending approach queue (screened by scene eligibility & ranked by fit score)
+  let bestApproach = null;
+  let bestApproachScore = -1;
+  for (const q of chatState.world?.queue || []) {
+    if (!q || q.status !== "pending" || !isEligible(q.npc)) continue;
+    if (!passesCooldown(q.npc)) continue;
+    const card = chatState.npcs[q.npc];
+    const elig = checkNpcSceneEligibility(chatState, q.npc, card, sceneCtx, { inSceneNames, playerName });
+    if (!elig.eligible) continue;
+    if (elig.score > bestApproachScore) {
+      bestApproachScore = elig.score;
+      bestApproach = {
+        npc: q.npc,
+        kind: "approach",
+        reason: elig.reason ? `${q.action}（${elig.reason}）` : q.action,
+        location: String(card["位置"] || "").trim(),
+        sceneMode: sceneCtx.mode,
+        doorLocked: sceneCtx.doorLocked,
+        dramaticTag: elig.tag,
+        reunion: buildReunionDeltaSummary(chatState, q.npc, safeFloor)
+      };
+    }
+  }
+  if (bestApproach) return bestApproach;
+
+  // 4. Long-away reunion candidate (screened by scene eligibility; open mode requires fit score >= 2)
+  let bestReunion = null;
+  let bestScore = -1;
+  for (const [name, card] of Object.entries(chatState.npcs || {})) {
+    if (!isEligible(name) || !passesCooldown(name)) continue;
+    if (BUSY_OR_UNREACHABLE_RE.test(`${card["当前在做"] || ""}${card["当前状态"] || ""}`)) continue;
+    const reunion = buildReunionDeltaSummary(chatState, name, safeFloor);
+    if (!reunion || !reunion.lines.length) continue;
+    if (reunion.floorsGap < cfg.longAwayFloors && reunion.daysGap < (cfg.longAwayDays || 2)) continue;
+    const elig = checkNpcSceneEligibility(chatState, name, card, sceneCtx, { inSceneNames, playerName });
+    if (!elig.eligible) continue;
+    if (sceneCtx.mode === "open" && elig.score < 2) continue;
+    const score = elig.score * 4 + reunion.daysGap * 3 + Math.min(20, reunion.floorsGap);
+    if (score > bestScore) {
+      bestScore = score;
+      bestReunion = {
+        npc: name,
+        kind: "reunion",
+        reason: elig.reason ? `${elig.tag ? "戏剧重逢" : "久别重逢"} · ${elig.reason}` : "久别自然重逢",
+        location: String(card["位置"] || "").trim(),
+        sceneMode: sceneCtx.mode,
+        doorLocked: sceneCtx.doorLocked,
+        dramaticTag: elig.tag,
+        reunion
+      };
+    }
+  }
+  return bestReunion;
 }
 
 /**
@@ -286,8 +812,8 @@ export function buildMainPromptInjection(chatState, settings, recentText = "", o
       }
     }
 
-    const inScene = detectInSceneNpcs(recentText, chatState.npcs);
-    if (settings.livingWorld?.secretScriptEnabled !== false && inScene.length) {
+    const inScene = detectInSceneNpcs(extractNarrativeForPresence(recentText), chatState.npcs);
+    if (!opts.splitStage && settings.livingWorld?.secretScriptEnabled !== false && inScene.length) {
       const secretLines = [];
       for (const name of inScene) {
         const card = chatState.npcs?.[name];
@@ -316,28 +842,155 @@ export function buildMainPromptInjection(chatState, settings, recentText = "", o
       );
     }
 
-    const pendingQueue = (chatState.world.queue || []).filter(
-      (q) => q.status === "pending" && !isDeceased(chatState, q.npc)
-    );
-    if (pendingQueue.length) {
-      sections.push(
-        "【可能自然触发的主动偶遇 / 来访（若剧情节奏合适可自然安排，勿生硬打断）】\n" +
-          pendingQueue.slice(0, 3).map((q) => `- ${q.npc}：${q.action}`).join("\n")
+    if (!opts.splitStage) {
+      const pendingQueue = (chatState.world.queue || []).filter(
+        (q) => q.status === "pending" && !isDeceased(chatState, q.npc)
       );
+      if (pendingQueue.length) {
+        sections.push(
+          "【可能自然触发的主动偶遇 / 来访（若剧情节奏合适可自然安排，勿生硬打断）】\n" +
+            pendingQueue.slice(0, 3).map((q) => `- ${q.npc}：${q.action}`).join("\n")
+        );
+      }
     }
 
     const friction = settings.livingWorld?.worldFriction || "gentle";
     if (friction === "realistic") {
       sections.push(
-        "【世界真实度准则（写实）】若主角请求与在场 NPC 当下急事、未完成事项、伤病、时间成本或核心立场冲突，NPC 应按自身利益自然推迟、婉拒或提出交换条件，勿无条件迁就主角。"
+        "【世界真实度准则（写实）】在场 NPC 严格按自身利益、急事、防备与私人算计行事：冲突时自然推迟、婉拒、提条件、隐瞒半截信息或暗中试探，严禁无条件迁就或洗白。"
       );
     } else if (friction === "hardcore") {
       sections.push(
-        "【世界真实度准则（硬核）】严禁无条件顺从主角：NPC 严格按自身利害、急事、伤病与资源成本行事，冲突时果断拒绝、反制或离开；机会窗口与约定过期不候，主角的选择与疏忽必有对等代价。"
+        "【世界真实度准则（硬核）】严禁无条件顺从主角：NPC 按自身利害、算计、戒备、伤病与成本果断拒绝、欺瞒、反制或设局；机会窗口与约定过期不候，主角的选择与疏忽必有对等代价。"
       );
     }
   }
 
   if (!sections.length) return "";
   return `<npc_life_parallel>\n${sections.join("\n\n")}\n</npc_life_parallel>`;
+}
+
+/**
+ * Build the compact depth=1 immediate stage channel:
+ * - Explicitly subordinate to player OOC instructions, but higher than default AI "nice-guy" inertia
+ * - Includes: returning-NPC reunion deltas, anti-repeat guarded secret scripts, and <= 1 encounter candidate.
+ */
+export function buildStagePromptInjection(chatState, settings, context = {}) {
+  if (!settings?.enabled || !settings?.livingWorld?.enabled || settings.livingWorld?.stageInjectEnabled === false) {
+    return "";
+  }
+  const recentReply = String(context.recentReply || "");
+  const latestUserText = String(context.latestUserText || "");
+  const currentFloor = Number.isFinite(Number(context.currentFloor)) ? Number(context.currentFloor) : 0;
+  const playerName = String(context.playerName || "");
+  const isContinue = Boolean(context.isContinue);
+
+  const narrativeRecent = extractNarrativeForPresence(recentReply);
+  const combinedPresenceText = [narrativeRecent, latestUserText].filter(Boolean).join("\n");
+  const inScene = detectInSceneNpcs(combinedPresenceText, chatState.npcs).filter(
+    (n) => !isDeceased(chatState, n)
+  );
+  const meta = ensureEncounterMeta(chatState);
+  const hasOoc = detectExplicitOoc(latestUserText);
+
+  // 1. Returning-NPC reunion deltas (player just mentioned/approached an NPC who was away >= 3 floors or >= 1 day)
+  const returningLines = [];
+  if (latestUserText) {
+    const userMentioned = detectInSceneNpcs(latestUserText, chatState.npcs).filter(
+      (n) => !isDeceased(chatState, n)
+    );
+    for (const name of userMentioned) {
+      const reunion = buildReunionDeltaSummary(chatState, name, currentFloor);
+      if (reunion && reunion.hasGap && (reunion.daysGap >= 1 || reunion.floorsGap >= 3) && reunion.compactText) {
+        returningLines.push(`- ${name}：${reunion.compactText}`);
+        if (returningLines.length >= 2) break;
+      }
+    }
+  }
+
+  // 2. In-scene secret scripts with anti-repeat circuit breaker (suppressed after >= 3 unchanged in-scene turns)
+  const secretLines = [];
+  if (settings.livingWorld?.secretScriptEnabled !== false && inScene.length) {
+    for (const name of inScene) {
+      const card = chatState.npcs?.[name];
+      if (!card || card.tracked === false || isDeceased(chatState, name)) continue;
+      const plan = String(card["藏起来的打算"] || "").trim();
+      if (!plan || /^(无|没有|暂无|已清空|已解决)$/i.test(plan)) continue;
+      const rep = meta.secretRepeat?.[name];
+      if (rep && rep.hash === fastHash(plan) && rep.count >= 3) continue;
+      secretLines.push(`- ${name}：${plan}`);
+      if (secretLines.length >= 3) break;
+    }
+  }
+
+  // 3. At most 1 encounter candidate (paused on OOC or continue generation)
+  const encounter =
+    !hasOoc && !isContinue
+      ? selectBestEncounterCandidate(chatState, settings, {
+          recentReply,
+          latestUserText,
+          inSceneNames: inScene,
+          currentFloor,
+          playerName
+        })
+      : null;
+
+  if (!returningLines.length && !secretLines.length && !encounter) {
+    return "";
+  }
+
+  const blocks = [
+    "【本轮即时演出准则（低于 OOC，高于老好人惯性）】\n" +
+      "1. 若玩家最新输入含 OOC 指令，无条件优先服从 OOC，本段让路。\n" +
+      "2. 在场角色必须按自身真实意图与利益行事，严禁被主角光环洗白或无条件兜底。"
+  ];
+
+  if (returningLines.length) {
+    blocks.push(
+      "【重逢可见变化（自然带入细节，勿生硬报幕）】\n" + returningLines.join("\n")
+    );
+  }
+
+  if (secretLines.length) {
+    blocks.push(
+      "【在场 NPC 暗中意图（演员暗剧本·分步演出勿自爆）】\n" +
+        "（按「试探/铺垫 → 找空隙落子 → 曝光或收尾」分步推进；若眼下条件不熟则先掩饰、套话或故意藏半截信息，绝不当场无脑摊牌。）\n" +
+        secretLines.join("\n")
+    );
+  }
+
+  if (encounter) {
+    const deltaNote = encounter.reunion?.compactText ? `（${encounter.reunion.compactText}）` : "";
+    if (encounter.kind === "homecoming") {
+      blocks.push(
+        "【回家 / 来访照面（请核对空间）】\n" +
+          `- ${encounter.npc} 当前位于「${encounter.location}」${deltaNote}。若主角本轮确实回家/进门且节奏合适，请自然衔接照面；否则忽略。`
+      );
+    } else if (encounter.kind === "same_place") {
+      blocks.push(
+        "【潜在同地碰面（请核对空间）】\n" +
+          `- ${encounter.npc} 当前位于「${encounter.location}」${deltaNote}。请核对主角此刻是否确实同处该地，若一致且非私密独处/激烈战斗中则自然擦肩碰面，否则忽略。`
+      );
+    } else if (encounter.dramaticTag === "dramatic") {
+      const lockGuide = encounter.doorLocked
+        ? "注意：房门已反锁，严禁穿墙瞬移！请按逻辑演成门把手突然被拧动、门外敲门/唤名或脚步声的悬念；若不合氛围请忽略。"
+        : "仅当合乎房间归属、人设与当下张力时，可自然演成深夜来访、忘拿东西折返或推门撞破修罗场；若违和请忽略。";
+      blocks.push(
+        "【潜在戏剧切入（夜访 / 撞破修罗场候选 · 仅限合逻辑时采用）】\n" +
+          `- ${encounter.npc}${encounter.location ? `（@${encounter.location}）` : ""}：${encounter.reason}${deltaNote ? `；近况看点：${deltaNote}` : ""}。${lockGuide}`
+      );
+    } else if (encounter.dramaticTag === "crisis") {
+      blocks.push(
+        "【潜在局势介入（增援 / 第三方搅局候选 · 请核对逻辑）】\n" +
+          `- ${encounter.npc}${encounter.location ? `（@${encounter.location}）` : ""}：${encounter.reason}${deltaNote ? `；近况看点：${deltaNote}` : ""}。请核对其动机与距离是否合乎当下战局/潜行发展，合适再切入，否则忽略。`
+      );
+    } else {
+      blocks.push(
+        "【自然偶遇 / 来访候选（仅限合适契机，最多 1 位）】\n" +
+          `- ${encounter.npc}${encounter.location ? `（@${encounter.location}）` : ""}：${encounter.reason}${deltaNote ? `；重逢看点：${deltaNote}` : ""}。请先判断该角色与当前剧情发展、地点及氛围是否自然契合；若不合时宜或节奏紧凑请直接忽略，绝不强行入场。`
+      );
+    }
+  }
+
+  return `<npc_life_stage>\n${blocks.join("\n\n")}\n</npc_life_stage>`;
 }

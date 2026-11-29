@@ -12,15 +12,54 @@ function deepClone(obj) {
   return JSON.parse(JSON.stringify(obj));
 }
 
+export function sanitizeApiProfile(raw = {}, fallbackIdx = 0) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const id = String(src.id || `prof_${Date.now().toString(36)}_${fallbackIdx}`).trim();
+  const model = String(src.model || "").trim();
+  const apiurl = String(src.apiurl || "").trim();
+  const name = String(src.name || model || apiurl || `配置 ${fallbackIdx + 1}`).trim();
+  const temp = Number(src.temperature);
+  const maxTok = Number(src.maxTokens);
+  const timeout = Number(src.timeoutSec);
+  return {
+    id,
+    name,
+    apiurl,
+    key: String(src.key || "").trim(),
+    model,
+    direct: src.direct !== false,
+    temperature: Number.isFinite(temp) ? Math.max(0, Math.min(2, temp)) : 0.5,
+    maxTokens: Number.isFinite(maxTok) && maxTok > 0 ? Math.round(maxTok) : 4096,
+    timeoutSec: Number.isFinite(timeout) ? Math.max(15, Math.min(240, Math.round(timeout))) : 90
+  };
+}
+
 function mergeSettings(raw) {
   const base = createDefaultSettings();
   if (!raw || typeof raw !== "object") return base;
   const lwRaw = raw.livingWorld || {};
   const validFriction =
     lwRaw.worldFriction === "realistic" || lwRaw.worldFriction === "hardcore" ? lwRaw.worldFriction : "gentle";
+  const validFreq =
+    lwRaw.encounterFrequency === "off" ||
+    lwRaw.encounterFrequency === "low" ||
+    lwRaw.encounterFrequency === "high"
+      ? lwRaw.encounterFrequency
+      : "normal";
+  const rawDepth = Number(lwRaw.stageInjectDepth);
+  const stageInjectDepth = Number.isFinite(rawDepth) ? Math.max(0, Math.min(5, Math.round(rawDepth))) : 1;
+
+  const profiles = Array.isArray(raw.apiProfiles)
+    ? raw.apiProfiles.filter((p) => p && typeof p === "object").map((p, idx) => sanitizeApiProfile(p, idx))
+    : [];
+  const activeId = String(raw.activeApiProfileId || "").trim();
+  const activeApiProfileId = profiles.some((p) => p.id === activeId) ? activeId : "";
+
   return {
     ...base,
     ...raw,
+    apiProfiles: profiles,
+    activeApiProfileId,
     api: { ...base.api, ...(raw.api || {}) },
     worldbook: {
       ...base.worldbook,
@@ -32,7 +71,14 @@ function mergeSettings(raw) {
         ? raw.worldbook.customFields
         : [...WB_PRESETS.full]
     },
-    livingWorld: { ...base.livingWorld, ...lwRaw, worldFriction: validFriction },
+    livingWorld: {
+      ...base.livingWorld,
+      ...lwRaw,
+      stageInjectEnabled: lwRaw.stageInjectEnabled !== false,
+      stageInjectDepth,
+      encounterFrequency: validFreq,
+      worldFriction: validFriction
+    },
     cost: { ...base.cost, ...(raw.cost || {}) },
     customSegments: Array.isArray(raw.customSegments) ? raw.customSegments : []
   };
@@ -75,6 +121,25 @@ export function sanitizeNpcCard(name, raw = {}) {
         内容: String(x["内容"] || x.content || "").trim(),
         结果: String(x["结果"] || "").trim()
       }));
+  }
+
+  if (src.lastSeenFloor != null && Number.isSafeInteger(Number(src.lastSeenFloor))) {
+    card.lastSeenFloor = Number(src.lastSeenFloor);
+  }
+  if (typeof src.lastSeenTime === "string" && src.lastSeenTime.trim()) {
+    card.lastSeenTime = src.lastSeenTime.trim();
+  }
+  if (src.leaveSnapshot && typeof src.leaveSnapshot === "object") {
+    const snap = src.leaveSnapshot;
+    card.leaveSnapshot = {
+      floor: Number.isSafeInteger(Number(snap.floor)) ? Number(snap.floor) : -1,
+      storyTime: String(snap.storyTime || "").trim(),
+      位置: String(snap["位置"] || "").trim(),
+      当前状态: String(snap["当前状态"] || "").trim(),
+      "衣物/随身物": String(snap["衣物/随身物"] || "").trim(),
+      "伤势/体力": String(snap["伤势/体力"] || "").trim(),
+      未完成数: Math.max(0, Math.round(Number(snap["未完成数"]) || 0))
+    };
   }
   return card;
 }
@@ -166,6 +231,24 @@ export function normalizeChatState(raw) {
     }
   }
   const w = raw.world && typeof raw.world === "object" ? raw.world : {};
+  const em = w.encounterMeta && typeof w.encounterMeta === "object" ? w.encounterMeta : {};
+  const cleanCooldowns = {};
+  if (em.cooldowns && typeof em.cooldowns === "object") {
+    for (const [k, v] of Object.entries(em.cooldowns)) {
+      if (k && Number.isFinite(Number(v))) cleanCooldowns[k] = Number(v);
+    }
+  }
+  const cleanSecretRepeat = {};
+  if (em.secretRepeat && typeof em.secretRepeat === "object") {
+    for (const [k, v] of Object.entries(em.secretRepeat)) {
+      if (k && v && typeof v === "object" && v.hash) {
+        cleanSecretRepeat[k] = {
+          hash: String(v.hash),
+          count: Math.max(1, Math.round(Number(v.count) || 1))
+        };
+      }
+    }
+  }
   return {
     ...base,
     storyTime: String(raw.storyTime || ""),
@@ -187,7 +270,21 @@ export function normalizeChatState(raw) {
       clocks: Array.isArray(w.clocks) ? w.clocks : [],
       deceased: w.deceased && typeof w.deceased === "object" ? w.deceased : {},
       clockScanHashes: Array.isArray(w.clockScanHashes) ? w.clockScanHashes : [],
-      lastStoryDate: String(w.lastStoryDate || "")
+      lastStoryDate: String(w.lastStoryDate || ""),
+      encounterMeta: {
+        pinnedNpc: String(em.pinnedNpc || "").trim(),
+        blockedNpcs: Array.isArray(em.blockedNpcs)
+          ? Array.from(new Set(em.blockedNpcs.map((n) => String(n || "").trim()).filter(Boolean)))
+          : [],
+        cooldowns: cleanCooldowns,
+        lastInScene: Array.isArray(em.lastInScene)
+          ? Array.from(new Set(em.lastInScene.map((n) => String(n || "").trim()).filter(Boolean)))
+          : [],
+        secretRepeat: cleanSecretRepeat,
+        lastGlobalEncounterFloor: Number.isSafeInteger(Number(em.lastGlobalEncounterFloor))
+          ? Number(em.lastGlobalEncounterFloor)
+          : -1
+      }
     }
   };
 }

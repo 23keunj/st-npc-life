@@ -1,4 +1,4 @@
-export const VERSION = "4.1.3";
+export const VERSION = "4.2.0";
 export const PLUGIN_NAME = "NPC Life · 活世界";
 
 // Brand-new independent storage keys (zero collision with legacy Bifa)
@@ -8,6 +8,7 @@ export const KEYS = {
   FLOOR_SNAP: "npclife_v4_snap",
   EXT_SETTINGS_SLOT: "npc_life_v4",
   PROMPT_INJECT_ID: "npc_life_v4_world",
+  STAGE_INJECT_ID: "npc_life_v4_stage",
   WORLDBOOK_ENTRY_NAME: "【NPC Life】NPC幕后生活",
   WORLDBOOK_MARKER: "<!-- NPCLIFE_V4_WB -->"
 };
@@ -68,6 +69,8 @@ export function createDefaultSettings() {
     uiLayout: "auto", // "auto" | "desktop" | "mobile"
 
     // Sub-API config (STRICTLY secondary API only, 0 main-model fallback)
+    apiProfiles: [], // [{ id, name, apiurl, key, model, direct, temperature, maxTokens, timeoutSec }]
+    activeApiProfileId: "",
     api: {
       apiurl: "",
       key: "",
@@ -100,6 +103,9 @@ export function createDefaultSettings() {
       enabled: true,
       worldTrendsEnabled: true,
       secretScriptEnabled: true, // Inject in-scene NPCs' hidden plans as actor subtext (max 3, Show Don't Tell)
+      stageInjectEnabled: true, // Dedicated depth=1 stage channel for OOC-subordinate actor subtext & encounters
+      stageInjectDepth: 1,
+      encounterFrequency: "normal", // "off" | "low" | "normal" | "high"
       worldFriction: "gentle", // "gentle" | "realistic" | "hardcore"
       isolatedNpcCalls: false,
       isolatedMaxNpcs: 3,
@@ -139,7 +145,15 @@ export function createEmptyChatState() {
       clocks: [],
       deceased: {}, // { [name]: { at, reason, clockId, revealed, revealedAt, location, traces } }
       clockScanHashes: [],
-      lastStoryDate: ""
+      lastStoryDate: "",
+      encounterMeta: {
+        pinnedNpc: "",
+        blockedNpcs: [],
+        cooldowns: {},
+        lastInScene: [],
+        secretRepeat: {},
+        lastGlobalEncounterFloor: -1
+      }
     }
   };
 }

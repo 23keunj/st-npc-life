@@ -1,29 +1,14 @@
 import { CLOCK_OUTCOMES } from "./constants.js";
 import { callSubApi, parseJsonRobust } from "./api.js";
-import { extractStoryDate, fastHash, parseElapsedDays, textMentionsNpc } from "./text.js";
+import { extractStoryDate, fastHash, normalizeLocationCore, parseElapsedDays, textMentionsNpc } from "./text.js";
+
+export { normalizeLocationCore };
 
 const RISK_KEYWORDS = [
   "囚禁", "软禁", "饿死", "断粮", "绝食", "重伤", "毒发", "剧毒", "病危", "绝症",
   "失踪", "被捕", "处决", "斩首", "死刑", "流放", "叛变", "背叛", "远行", "离开",
   "期限", "最后期限", "活不过", "撑不过", "没人照料", "无人照顾", "倒计时"
 ];
-
-const LOC_SUFFIX_RE =
-  /(?:大门口|正门口|后门口|门口|门外|门前|里面|内部|旁边|附近|周边|大厅|大堂|广场|一楼|二楼|三楼|楼上|楼下|室内|室外|屋外|屋内|外头|里头|里|外|内|处)$/u;
-
-/**
- * Strip trailing spatial qualifiers so e.g. "图书馆门口" can still match "图书馆".
- */
-export function normalizeLocationCore(loc) {
-  let s = String(loc || "").trim();
-  if (s.length < 3) return s;
-  for (let i = 0; i < 2; i++) {
-    const stripped = s.replace(LOC_SUFFIX_RE, "").trim();
-    if (stripped.length >= 2 && stripped !== s) s = stripped;
-    else break;
-  }
-  return s;
-}
 
 export function isDeceased(chatState, npcName) {
   return Boolean(chatState?.world?.deceased?.[npcName]);

@@ -135,9 +135,10 @@ async function boot() {
     host.events.on(ev.CHARACTER_MESSAGE_RENDERED, () => scheduleAutoUpdate("CHARACTER_MESSAGE_RENDERED"));
   }
 
-  // 2. Before main generation -> single-flight prompt injection + optional isolated NPC side-updates
-  host.events.on(ev.GENERATION_STARTED, async () => {
-    await engine.handleBeforeGeneration();
+  // 2. Before main generation -> filter quiet/dryRun/impersonate, single-flight dual-channel prompt injection
+  host.events.on(ev.GENERATION_STARTED, async (type, _params, dryRun) => {
+    if (dryRun || type === "quiet" || type === "impersonate") return;
+    await engine.handleBeforeGeneration({ type: String(type || ""), dryRun: Boolean(dryRun) });
   });
 
   // 3. Swipe / delete -> unified rollback for BOTH NPC cards & living-world/clocks!

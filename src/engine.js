@@ -1,4 +1,4 @@
-import { GENERIC_TITLES, KEYS, createBlankNpcCard } from "./constants.js";
+import { GENERIC_TITLES, KEYS, NPC_STANCES, createBlankNpcCard } from "./constants.js";
 import { callSubApi, createTurnBudget, parseJsonRobust, recordDiagnostic } from "./api.js";
 import {
   advanceFateClocks,
@@ -13,6 +13,7 @@ import {
   buildStagePromptInjection,
   diffuseRumorsLocal,
   formatActiveWorldTrends,
+  formatHighBondOffstageHints,
   formatRecentInteractions,
   pushRumor,
   recordKnows,
@@ -53,15 +54,17 @@ export const COMPACT_SYSTEM_PROMPT = `你是「NPC Life · 活世界」的后台
    - 第一优先：世界书与人设赋予角色自己的核心主目标与执念，绝不为讨好主角放弃自我；
    - 第二优先：与主角已有羁绊、未完成约定、利益冲突或共同线索的关联角色，须出于自身利害（而非讨好主角）在幕后与主角产生因果交集（如暗中打听、竞争、防备、利用或借势；外围弱关系角色不要强行扯上主角）；
    - 第三优先：纯个人生活流点缀时间推移与日常烟火气。
-3. 人性三光谱（严禁全员老好人，也严禁无脑全员反派）：
-   - 允许并存「体己善意私心 / 现实灰度算计（藏半截情报、坐地起价、甩锅、试探套话）/ 有因可循的敌意暗算（仅当人设本就阴暗势利、立场对立、嫉妒怨恨或主角露富/招惹时自然生出）」。善良守信者不强行黑化。
-4. 时间推进、归属位置与反雷同：核心三字段「当前在做 / 当前状态 / 位置」每轮必返且随剧情时刻推进，严禁换近义词原地踏步；「位置」必须写清归属或具名地标（如“主角家客厅 / 林霜自家公寓 / 城北药铺”），禁止只写“房间 / 家里 / 街道”等无主泛词；具体名词不可泛化。
+3. 人性三光谱、私密尺度自洽与严禁廉价洗白：
+   - 允许并存「体己善意私心 / 现实灰度算计（藏半截情报、坐地起价、甩锅、试探套话）/ 有因可循的敌意暗算（当主角抢资源、当众打脸、露富或立场冲突时自然从戒备滑向敌对）」。善良守信者不强行黑化，但严禁因为主角客气、嘴炮或小恩小惠就把「敌对 / 戒备」洗白成「友善 / 亲密」。
+   - 角色独处等待与幕后私生活的具体表现由性格、既有正文尺度与世界书基调决定：若世界书明示成人向基调或该角色在正文中本就频繁涉及亲密/欲念纠缠，独处时可忠于人设与既有尺度自然流露私密心绪或私人举动（切勿机械洁癖化）；若正文与世界书偏清水日常，则保持日常与克制，严禁无端强行插入逾矩内容。
+4. 时间推进、归属位置、生活动线流动与反雷同：核心三字段「当前在做 / 当前状态 / 位置」每轮必返且随剧情时刻推进，严禁换近义词原地踏步；「位置」必须写清归属或具名地标（如“主角家客厅 / 林霜自家公寓 / 城北药铺”），禁止只写“房间 / 家里 / 街道”等无主泛词；具体名词不可泛化。离场 NPC 随时间推移须按其身份锚点在私密居所与公共活动区（街市/茶楼酒馆/工作学习地/商业区/公共区/外出采买办事）之间自然流动，严禁全员长期死蹲私宅或偏僻死角原地打转（坐镇老巢的反派首领、明确被囚、重伤卧床、远行或设定足不出户者除外）。
 5. 角色筛选与在场核对：凡是在【最新回复】中实际在场互动、对话或有明确戏份的重要角色（无论正式姓名还是“姐姐/管家/老师”等固定核心称谓）全部识别平铺建档，只排除主角本人与无台词纯背景路人；昵称合并入正式名并写入 "别名"。同时在顶层 "在场NPC" 列出本轮正文中实际同场互动的角色正式名（仅在状态栏列表出现、未实际同场者勿列入）。
 6. 增量返回与分步推进：除核心三字段外，其余字段仅在有实质变化时返回，单字段控制在 1 句话内防截断；仅确实死亡的角色列入 "移除NPC"（远行/失联不移除）。若在场角色的「藏起来的打算」本轮已试探、受阻、实施或被识破，下轮必须推进到下一阶段（改策略/收手/曝光收尾）或显式返回 "" 清空，严禁原句照抄连挂多轮；「伤势/体力」痊愈亦返回 "" 清空。
 
 输出 JSON 结构：
 {
   "剧情时间": "YYYY-MM-DD HH:mm（严格以正文为准，无明确时间可省略）",
+  "主角位置": "本轮正文结尾主角所处地点（简明具名，未移动可沿用旧值）",
   "在场NPC": ["仅本轮正文中实际同场互动的角色正式名"],
   "移除NPC": ["仅确实死亡的已追踪角色名"],
   "世界近况": [{"地点":"城北/全域","内容":"公开大事件如戒严/天灾/祭典（仅正文新发生公开大事时返，平时省略）","范围":"公开|传闻"}],
@@ -69,6 +72,7 @@ export const COMPACT_SYSTEM_PROMPT = `你是「NPC Life · 活世界」的后台
   "新命运钟": [{"npc":"角色名","location":"地点","title":"若无人干预会恶化的定时危机（如中毒/被囚断粮/重伤，无则省略）","deadlineDays":14,"outcome":"dead|critical|missing|leave|betray"}],
   "角色名": {
     "身份锚点": "角色核心底色与典型一天（新建必填）",
+    "对主角立场": "亲密|友善|中立|戒备|敌对（建档必填或实质质变时返）",
     "别名": ["昵称或绰号"],
     "位置": "带归属或具名地标的当前地点",
     "当前在做": "此刻正在做什么（随时间推进，不雷同）",
@@ -92,14 +96,16 @@ export const FULL_SYSTEM_PROMPT = `你是「NPC Life · 活世界」——维护
 0. 主角去中心化与三层驱动（给人真实去中心的体感，而非死水一潭）：
    - 绝对独立的人格与立场：任何 NPC 严禁无底线讨好或迎合主角，必须保留自身尊严、利害与既定性格；紧密关系也不是主角中心化的通行证，亲密 NPC 同样拥有自己的事业、烦恼、社交圈与独立追求。
    - 三层驱动优先级：① 首要推进世界书/人设赋予该角色自己的核心主目标与执念；② 仅针对与主角已有羁绊、未完成约定、利益冲突或共同线索的核心/关联角色，让其出于自身利益或戒备在幕后与主角产生因果交集（如打听、利用、防备、竞争或顺势借力；外围弱关系路人甲严禁强行扯上主角防假世界感）；③ 其余时间以个人生活流填充时间感。
-   - 人性三光谱（防全员圣人，也防全员反派）：真实世界里 NPC 的内心与打算应自然覆盖三类层次——体己善意私心、现实灰度算计（抬价、隐藏半截信息、甩锅、试探套话）、以及有因可循的敌意暗算（仅在人设本就阴暗势利、立场对立、嫉妒怨恨或主角露富/招惹对方时生成）。原本善良忠诚的角色严禁无端黑化。
-1. 时间推进与反雷同：
+   - 人性三光谱与严禁廉价洗白：真实世界里 NPC 的内心与打算应自然覆盖三类层次——体己善意私心、现实灰度算计（抬价、隐藏半截信息、甩锅、试探套话）、以及有因可循的敌意暗算（当人设本就阴暗势利、立场对立，或主角抢资源、当众打脸、露富招惹对方时自然从戒备滑向敌对）。原本善良忠诚者不无端黑化，但严禁因主角客气、嘴炮或小恩小惠就把「敌对 / 戒备」轻易洗白为「友善 / 亲密」。
+1. 时间推进、生活动线流动与反雷同：
    - 时间流逝（几十分钟 / 几小时 / 过夜 / 数日 / 数月）必然改变 NPC 状态；所有 NPC 状态时刻必须与【最新回复】结尾时刻一致，作息贴合昼夜。
+   - 离场 NPC 随时间推移须按其身份锚点在私密居所与公共活动区（街市/茶楼酒馆/工作学习地/商业区/公共区/外出采买办事）之间自然流动，严禁全员长期死蹲私宅或偏僻死角原地打转（坐镇老巢的反派首领、明确被囚、重伤卧床、远行或设定足不出户者除外）。
    - 反雷同自检：拿本轮「当前在做 / 位置 / 当前状态」对照旧卡，若只是换近义词原地踏步，必须重写为真正推进后的阶段/地点/行动。
 2. 不强行突变，允许行动自然进展：
    - 没有依据就不凭空杀死角色或改写既定关系；若旧卡已有计划、目标、未完成事项或藏起来的打算，则按时间、性格与条件自然推进（试探 / 实施 / 受挫调整 / 完成）。
-3. 深层动机与角色一致性：
+3. 深层动机、私密尺度自洽与角色一致性：
    - 行为由深层动机（守护所爱、生存、利益、补偿过往、野心、嫉妒等）驱动；优先贴合世界书人设，与已发生剧情冲突时以剧情为准；每个字段控制在 1~2 句。
+   - 角色独处等待与幕后私生活的具体表现由其性格、既有正文尺度与世界书基调自然决定：若世界书明示成人向基调或该角色在正文中本就频繁涉及亲密/欲念纠缠，独处时可忠于人设与既有尺度自然流露私密心绪或私人举动（切勿机械洁癖化）；若正文与世界书偏清水日常，则保持日常与克制，严禁无端强行插入逾矩内容。
 4. 动态字段分工、归属地名与一致性铁律：
    - 具体名词不可泛化（优先级仅次于防全知）：旧卡写下的具体物品名 / 人名 / 地点 / 约定（如“玩偶”“市二医院”），除非正文明确改换或遗失，必须原样保留，严禁泛化为“礼物 / 东西 / 某处”。
    - 「位置」必须写清归属或具名地标（如“主角家客厅”“林霜自家公寓”“城北药铺”），禁止只写“房间 / 家里 / 街道”等无主泛词。
@@ -114,12 +120,12 @@ export const FULL_SYSTEM_PROMPT = `你是「NPC Life · 活世界」——维护
 7. 防全知铁律（第一优先级，覆盖所有字段）：
    - 每个 NPC 只知道自己亲眼看到、亲耳听到、亲身经历或正文明确写明被告知/传信的事。未出场的 NPC 不知道最新正文与【最新用户输入】里的任何内容，即使以“听说/担心”的形式也不得泄露未告知事件。
    - 旧状态卡内容是其过往亲历，默认可信，严禁清洗旧记忆；若旧卡误写入越界信息，本轮修正为它自己知道的内容。
-8. 身份锚点：
-   - 新建必填一句话「身份锚点」，概括其独立于主角的身份、性格底色与「典型一天」（几点起、白天在哪、常来往的人），后续只在人设被剧情改写时更新。
+8. 身份锚点与对主角立场：
+   - 新建必填一句话「身份锚点」（身份、性格底色与典型一天）与「对主角立场」（只能是 "亲密|友善|中立|戒备|敌对" 之一），后续仅在实质质变或人设改写时返回（立场变动一次最多挪一档，禁止廉价洗白）。
 
 输出格式要求：
 - 只输出一个完整 JSON 对象，首个非空白字符必须是 {，最后一个必须是 }。禁止任何解释、Markdown 代码围栏及 <think> / <reasoning> 等思维标签；JSON 字符串内禁止裸换行。
-- 顶层键只能是 "剧情时间"、"在场NPC"（可选字符串数组）、"移除NPC"、"世界近况"（可选）、"幕后交集"（可选：[{"类型":"交易|赠物|合作|争执|暗算|求助|结盟|撞破|传信","参与":["角色A","角色B"],"地点":"","内容":"两个离场/关联角色私下发生的真实动作或事件（非闲聊，严守防全知）","余波":"实质后果（如物品易手/添伤/债务/芥蒂/新盘算，且须同步写入双方状态卡对应字段）","传闻":"可选"}]）、"新命运钟"（可选）与各 NPC 正式名（所有 NPC 一律平铺在顶层，不要包在分组数组里）。
+- 顶层键只能是 "剧情时间"、"主角位置"（简明具名写出本轮正文结尾主角所处地点，未移动可沿用旧值）、"在场NPC"（可选字符串数组）、"移除NPC"、"世界近况"（可选）、"幕后交集"（可选：[{"类型":"交易|赠物|合作|争执|暗算|求助|结盟|撞破|传信","参与":["角色A","角色B"],"地点":"","内容":"两个离场/关联角色私下发生的真实动作或事件（非闲聊，严守防全知）","余波":"实质后果（如物品易手/添伤/债务/芥蒂/新盘算，且须同步写入双方状态卡对应字段）","传闻":"可选"}]）、"新命运钟"（可选）与各 NPC 正式名（所有 NPC 一律平铺在顶层，不要包在分组数组里）。
 - "剧情时间" 严格读取自【最新回复】标注时刻（"YYYY-MM-DD HH:mm"，无明确时间可省略，严禁自创超前时间线）。`;
 
 export function getEffectiveSystemPrompt(settings) {
@@ -152,6 +158,7 @@ export function buildUpdateMessages({
   worldbookText,
   currentCards,
   inSceneNames,
+  currentFloor = 0,
   expandMacro
 }) {
   const expand = typeof expandMacro === "function" ? expandMacro : (x) => x;
@@ -181,6 +188,14 @@ export function buildUpdateMessages({
     if (interBlock) {
       staticParts.push(
         `【近期 NPC 幕后交集（供延续已有暗线；非参与者不知情，勿重复照抄）】\n${interBlock}`
+      );
+    }
+  }
+  if (settings.livingWorld?.enabled !== false) {
+    const bondHints = formatHighBondOffstageHints(chatState, currentFloor, settings, inSceneNames);
+    if (bondHints) {
+      staticParts.push(
+        `【高羁绊离场 NPC 心绪动向参考（严格防全知：不知主角所在何处，仅体现其自身想念、走神或找借口动身探看的念头）】\n${bondHints}`
       );
     }
   }
@@ -343,12 +358,16 @@ function mergeKeyEvents(existingText, incomingText) {
 export function mergeUpdateResponse(chatState, parsedData, settings, playerName = "", inSceneNames = []) {
   if (!parsedData || typeof parsedData !== "object") return { changedNpcs: [], addedNpcs: [] };
 
-  const metaKeys = new Set(["剧情时间", "移除NPC", "世界近况", "幕后交集", "新命运钟", "storyTime", "removeNpcs"]);
+  const metaKeys = new Set(["剧情时间", "主角位置", "移除NPC", "世界近况", "幕后交集", "新命运钟", "storyTime", "playerLocation", "removeNpcs"]);
   if (typeof parsedData["剧情时间"] === "string" && parsedData["剧情时间"].trim()) {
     chatState.storyTime = parsedData["剧情时间"].trim();
   } else if (parsedData["剧情时间"] && typeof parsedData["剧情时间"] === "object") {
     const endT = String(parsedData["剧情时间"]["结束"] || parsedData["剧情时间"]["开始"] || "").trim();
     if (endT) chatState.storyTime = endT;
+  }
+  const parsedPlayerLoc = String(parsedData["主角位置"] || parsedData.playerLocation || "").trim();
+  if (parsedPlayerLoc) {
+    chatState.playerLocation = parsedPlayerLoc;
   }
 
   const removeList = Array.isArray(parsedData["移除NPC"]) ? parsedData["移除NPC"] : [];
@@ -470,6 +489,10 @@ export function mergeUpdateResponse(chatState, parsedData, settings, playerName 
         if (!card["身份锚点"] || card["身份锚点"].length < 8) {
           card["身份锚点"] = val["身份锚点"].trim();
         }
+      }
+      const nextStance = String(val["对主角立场"] || val["对主角态度"] || val.stance || "").trim();
+      if (NPC_STANCES.includes(nextStance)) {
+        card["对主角立场"] = nextStance;
       }
       for (const f of strFields) {
         if (typeof val[f] === "string") {
@@ -869,6 +892,24 @@ export function createNpcLifeEngine(host) {
     return await persistState(null, true);
   };
 
+  const setNpcStance = async (name, stance) => {
+    const cleanName = String(name || "").trim();
+    const cleanStance = String(stance || "").trim();
+    const card = chatState.npcs[cleanName];
+    if (!card || !NPC_STANCES.includes(cleanStance)) return chatState;
+    card["对主角立场"] = cleanStance;
+    if (cleanStance === "亲密") {
+      card.bondScore = Math.max(24, Number(card.bondScore) || 0);
+      if ((Number(card.hostilityScore) || 0) >= 20) card.hostilityScore = 0;
+    } else if (cleanStance === "友善" || cleanStance === "中立") {
+      if ((Number(card.hostilityScore) || 0) >= 20) card.hostilityScore = 0;
+      if (cleanStance === "中立" && (Number(card.bondScore) || 0) >= 24) card.bondScore = 12;
+    } else if (cleanStance === "敌对") {
+      card.hostilityScore = Math.max(24, Number(card.hostilityScore) || 0);
+    }
+    return await persistState(null, true);
+  };
+
   const reviveNpc = async (name) => {
     if (!reviveDeceasedNpc(chatState, name)) return chatState;
     return await persistState(null, true);
@@ -1036,6 +1077,13 @@ export function createNpcLifeEngine(host) {
           delete cardCopy.lastSeenFloor;
           delete cardCopy.lastSeenTime;
           delete cardCopy.leaveSnapshot;
+          delete cardCopy.bondScore;
+          delete cardCopy.intimateTurns;
+          delete cardCopy.hostilityScore;
+          delete cardCopy.bossPressure;
+          delete cardCopy.bossLastDispatchFloor;
+          delete cardCopy.bossPeakFloor;
+          delete cardCopy.seekingSinceFloor;
           if (settings.worldbook?.readEnabled && wbRes.rawEntries.length) {
             const rawRef = findNpcPersonaRef(wbRes.rawEntries, name, cardCopy.aliases, includedWb);
             if (rawRef) {
@@ -1064,6 +1112,7 @@ export function createNpcLifeEngine(host) {
           worldbookText: wbRes.text,
           currentCards: promptCards,
           inSceneNames,
+          currentFloor: floorId,
           expandMacro: host.prompt.expandMacros
         });
 
@@ -1122,7 +1171,10 @@ export function createNpcLifeEngine(host) {
           inSceneNames: effectiveInScene,
           floorId,
           storyTime: chatState.storyTime,
-          skipInteractionIds: merged.addedInteractionIds
+          skipInteractionIds: merged.addedInteractionIds,
+          narrativeText: narrativeLatest,
+          latestUserText,
+          settings
         });
         diffuseRumorsLocal(chatState);
         refreshEncounterQueue(chatState, effectiveInScene);
@@ -1228,6 +1280,7 @@ export function createNpcLifeEngine(host) {
     renameNpc,
     deleteNpc,
     toggleNpcTracked,
+    setNpcStance,
     reviveNpc,
     clearCurrentChat,
     importChatState,

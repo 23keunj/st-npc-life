@@ -1,4 +1,4 @@
-export const VERSION = "4.2.1";
+export const VERSION = "4.2.2";
 export const PLUGIN_NAME = "NPC Life · 活世界";
 
 // Brand-new independent storage keys (zero collision with legacy Bifa)
@@ -42,6 +42,8 @@ export const WB_PRESETS = {
   full: WB_FIELD_DEFS.filter((f) => f.key !== "藏起来的打算").map((f) => f.key),
   minimal: ["位置", "当前在做", "当前状态"]
 };
+
+export const NPC_STANCES = ["亲密", "友善", "中立", "戒备", "敌对"];
 
 export const CLOCK_OUTCOMES = {
   dead: { label: "死亡", icon: "💀", fatal: true },
@@ -139,6 +141,7 @@ export function createEmptyChatState() {
   return {
     version: 4,
     storyTime: "",
+    playerLocation: "",
     lastProcessedFloor: -1,
     updateCount: 0,
     lastUpdateAt: 0,
@@ -168,6 +171,7 @@ export function createEmptyChatState() {
 export function createBlankNpcCard(overrides = {}) {
   return {
     身份锚点: "",
+    对主角立场: "",
     aliases: [],
     tracked: true,
     位置: "",

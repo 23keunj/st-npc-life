@@ -149,17 +149,56 @@ const OWNERLESS_LOCATIONS = new Set([
   "厕所", "外面", "里面", "街上", "街道"
 ]);
 
+const GENERIC_ANCHOR_STOP = new Set([
+  ...OWNERLESS_LOCATIONS,
+  "外", "内", "里", "上", "下", "中", "东", "西", "南", "北",
+  "东侧", "西侧", "南侧", "北侧", "东边", "西边", "南边", "北边",
+  "附近", "旁边", "周边", "一带", "一角", "角落", "深处", "外围",
+  "边缘", "里面", "外面", "主角", "自己", "自家", "这里", "那里"
+]);
+
+const LANDMARK_SCAN_RE =
+  /(荒山|破庙|茶楼|茶馆|酒馆|酒楼|客栈|药铺|医馆|诊所|医院|集市|市集|夜市|商业街|步行街|街道|广场|公园|商场|超市|咖啡馆|咖啡厅|书店|图书馆|学校|校园|教学楼|食堂|操场|宿舍楼|后山|山门|大殿|竹林|湖畔|河边|码头|车站|机场|教会|商行|酒吧|书院|府邸|庄园|古镇|城外|城北|城南|城东|城西|城区|郊外|山脚|山谷|林间|暗巷|巷口)/gu;
+
+/**
+ * Extract meaningful area / landmark anchors from a descriptive location string.
+ */
+export function extractLocationAnchors(loc) {
+  const core = normalizeLocationCore(loc);
+  if (!core || core.length < 2 || OWNERLESS_LOCATIONS.has(core)) return [];
+  const out = [];
+  const push = (token) => {
+    const t = String(token || "").trim();
+    if (t.length >= 2 && !GENERIC_ANCHOR_STOP.has(t) && !out.includes(t)) {
+      out.push(t);
+    }
+  };
+  for (const seg of core.split(/(?:北侧|南侧|东侧|西侧|北边|南边|东边|西边|附近|旁边|周边|一带|之|的|外|内|、|\/|·|—|-|\s+)/u)) {
+    push(seg);
+  }
+  const matches = core.match(LANDMARK_SCAN_RE) || [];
+  for (const m of matches) push(m);
+  return out;
+}
+
 const HOME_LOC_RE = /(家里|家中|客厅|厨房|玄关|卧室|公寓|宿舍|家门口|住宅|屋里)/;
 const HOMECOMING_ACTION_RE = /(回家|到家|回到家|推开家门|进家门|回公寓|回宿舍|回到公寓|回到宿舍|回到客厅|回到卧室|回卧室|进客厅)/;
 const COHABIT_ANCHOR_RE = /(同居|共住|妻子|太太|老婆|丈夫|老公|未婚妻|室友|合租|女仆|管家|妹妹|姐姐|弟弟|哥哥|家人|住在一起|同住)/;
 
 /**
- * Match NPC location against recent narrative tail + player's latest input using ownership clarity:
+ * Match NPC location against end-of-reply playerLocation + recent narrative tail + player's latest input using ownership clarity:
  * 1) Ownerless generic words never match;
  * 2) Residence words distinguish shared/player home vs other-person home;
- * 3) Named landmarks use fuzzy core matching.
+ * 3) Named landmarks match exact core or extracted fuzzy area/landmark anchors.
  */
-export function matchNpcLocationCollision(npcName, card, recentNarrative = "", latestUserText = "", playerName = "") {
+export function matchNpcLocationCollision(
+  npcName,
+  card,
+  recentNarrative = "",
+  latestUserText = "",
+  playerName = "",
+  playerLocation = ""
+) {
   const loc = String(card?.["位置"] || "").trim();
   if (!loc || loc.length < 2) return { matched: false, kind: null, location: "" };
   const core = normalizeLocationCore(loc);
@@ -167,8 +206,9 @@ export function matchNpcLocationCollision(npcName, card, recentNarrative = "", l
     return { matched: false, kind: null, location: "" };
   }
 
+  const cleanPlayerLoc = String(playerLocation || "").trim();
   const narrTail = extractNarrativeForPresence(recentNarrative).slice(-450);
-  const focusText = [narrTail, String(latestUserText || "").trim()].filter(Boolean).join("\n");
+  const focusText = [cleanPlayerLoc, narrTail, String(latestUserText || "").trim()].filter(Boolean).join("\n");
   if (!focusText) return { matched: false, kind: null, location: "" };
 
   if (HOME_LOC_RE.test(loc)) {
@@ -185,7 +225,7 @@ export function matchNpcLocationCollision(npcName, card, recentNarrative = "", l
 
     if (playerHomeOwned || (cohabitAnchor && !explicitOtherOwner)) {
       if (HOMECOMING_ACTION_RE.test(focusText) || (core.length >= 3 && focusText.includes(core))) {
-        return { matched: true, kind: "homecoming", location: loc };
+        return { matched: true, kind: "homecoming", location: loc, matchedAnchor: core };
       }
       return { matched: false, kind: null, location: "" };
     }
@@ -198,14 +238,23 @@ export function matchNpcLocationCollision(npcName, card, recentNarrative = "", l
         (core.length >= 3 && focusText.includes(core)) ||
         (ownerPlace.length >= 3 && focusText.includes(ownerPlace))
       ) {
-        return { matched: true, kind: "same_place", location: loc };
+        return { matched: true, kind: "same_place", location: loc, matchedAnchor: core || ownerPlace };
       }
     }
     return { matched: false, kind: null, location: "" };
   }
 
   if (core.length >= 2 && !OWNERLESS_LOCATIONS.has(core) && (focusText.includes(loc) || focusText.includes(core))) {
-    return { matched: true, kind: "same_place", location: loc };
+    return { matched: true, kind: "same_place", location: loc, matchedAnchor: core };
+  }
+
+  const npcAnchors = extractLocationAnchors(loc);
+  if (npcAnchors.length) {
+    const playerLocAnchors = cleanPlayerLoc ? extractLocationAnchors(cleanPlayerLoc) : [];
+    const hit = npcAnchors.find((a) => focusText.includes(a) || playerLocAnchors.includes(a));
+    if (hit) {
+      return { matched: true, kind: "same_area", location: loc, matchedAnchor: hit };
+    }
   }
   return { matched: false, kind: null, location: "" };
 }

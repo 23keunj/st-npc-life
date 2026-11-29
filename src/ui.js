@@ -1,5 +1,6 @@
 import {
   CLOCK_OUTCOMES,
+  NPC_STANCES,
   PLUGIN_NAME,
   VERSION,
   WB_FIELD_DEFS,
@@ -14,7 +15,7 @@ import {
 } from "./api.js";
 import { createClock, isDeceased, reviveOrUndoClock } from "./clocks.js";
 import { getEffectiveSystemPrompt } from "./engine.js";
-import { selectBestEncounterCandidate, upsertWorldTrend } from "./livingWorld.js";
+import { diagnoseEncounterStatus, resolveNpcStance, upsertWorldTrend } from "./livingWorld.js";
 import { detectInSceneNpcs, extractNarrativeForPresence } from "./text.js";
 import { syncWorldbook } from "./worldbook.js";
 
@@ -24,9 +25,9 @@ const THEME_KEY = "npclife_v4_theme";
 
 const ENCOUNTER_FREQ_LEVELS = [
   { key: "off", label: "关", desc: "仅手动指定优先偶遇，不自动插队" },
-  { key: "low", label: "低", desc: "约 12~18 回合不规则喘息 · 离场 16 回合重逢 · 按场景筛选合逻辑角色" },
-  { key: "normal", label: "中（推荐）", desc: "约 7~12 回合不规则喘息 · 离场 10 回合重逢 · 兼顾日常与夜访/修罗场" },
-  { key: "high", label: "高", desc: "约 4~7 回合不规则喘息 · 离场 6 回合重逢 · 更常碰撞或切入" }
+  { key: "low", label: "低", desc: "约 10~15 回合不规则喘息 · 高亲密慢热寻觅 / Boss 慢速攒压" },
+  { key: "normal", label: "中（推荐）", desc: "约 7~11 回合不规则喘息 · 贴合高亲密三性格递进 / 反派派兵" },
+  { key: "high", label: "高", desc: "约 4~7 回合不规则喘息 · 更活跃的重逢、寻觅与敌对试探" }
 ];
 
 const GLOBE_SVG = `<svg class="nl4-globe-svg" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -758,6 +759,12 @@ export function mountUi(host, engine) {
               <label>正式名（修改自动留旧名为别名）<input class="nl4-input" data-edit="newName" value="${esc(name)}"></label>
               <label>别名（顿号/逗号分隔）<input class="nl4-input" data-edit="aliases" value="${esc(aliasesStr)}"></label>
               <label class="nl4-span-2">身份锚点<input class="nl4-input" data-edit="身份锚点" value="${esc(card["身份锚点"])}"></label>
+              <label>对主角立场
+                <select class="nl4-input" data-edit="对主角立场">
+                  <option value="">自动识别（当前：${esc(resolveNpcStance(card))}）</option>
+                  ${NPC_STANCES.map((st) => `<option value="${esc(st)}" ${card["对主角立场"] === st ? "selected" : ""}>${esc(st)}</option>`).join("")}
+                </select>
+              </label>
               <label>位置<input class="nl4-input" data-edit="位置" value="${esc(card["位置"])}"></label>
               <label>当前状态<input class="nl4-input" data-edit="当前状态" value="${esc(card["当前状态"])}"></label>
               <label class="nl4-span-2">当前在做<input class="nl4-input" data-edit="当前在做" value="${esc(card["当前在做"])}"></label>
@@ -815,6 +822,24 @@ export function mountUi(host, engine) {
             </div>
 
             ${deathBannerHtml}
+
+            <div class="nl4-stance-bar" title="点选锁定该角色对主角的真实立场（戒备/敌对将在 Depth 1 强制防洗白）">
+              <span class="nl4-muted">立场：</span>
+              ${NPC_STANCES.map((st) => {
+                const curStance = resolveNpcStance(card);
+                const cls =
+                  st === "亲密"
+                    ? "nl4-st-intimate"
+                    : st === "友善"
+                      ? "nl4-st-friendly"
+                      : st === "戒备"
+                        ? "nl4-st-guarded"
+                        : st === "敌对"
+                          ? "nl4-st-hostile"
+                          : "nl4-st-neutral";
+                return `<button type="button" class="nl4-stance-pill ${cls} ${curStance === st ? "active" : ""}" data-act="set-stance" data-npc="${esc(name)}" data-stance="${esc(st)}">${esc(st)}</button>`;
+              }).join("")}
+            </div>
 
             <dl class="nl4-dl">
               <dt>身份锚点</dt><dd>${esc(card["身份锚点"] || "—")}</dd>
@@ -995,18 +1020,21 @@ export function mountUi(host, engine) {
               const recent = host.chat.getRecentAssistantMessages(1)[0]?.message || "";
               const latestUser = host.chat.getLatestUserMessage?.() || "";
               const inScene = detectInSceneNpcs(extractNarrativeForPresence(recent), chatState.npcs);
-              const previewCand = selectBestEncounterCandidate(chatState, settings, {
+              const diag = diagnoseEncounterStatus(chatState, settings, {
                 recentReply: recent,
                 latestUserText: latestUser,
                 inSceneNames: inScene,
                 currentFloor: Math.max(0, host.chat.lastMessageId?.() ?? 0),
-                playerName: host.chat.getPlayerInfo?.().name || ""
+                playerName: host.chat.getPlayerInfo?.().name || "",
+                playerLocation: chatState.playerLocation || ""
               });
+              const previewCand = diag.candidate;
               const livingTracked = Object.keys(chatState.npcs || {}).filter(
                 (n) => chatState.npcs[n]?.tracked !== false && !isDeceased(chatState, n)
               );
               return `
                 <div class="nl4-list-mini">
+                  ${chatState.playerLocation ? `<div><b>当前主角位置：</b>${esc(chatState.playerLocation)}</div>` : ""}
                   ${
                     em.pinnedNpc
                       ? `<div><span class="nl4-badge nl4-badge-scene">下轮优先</span> <b>${esc(em.pinnedNpc)}</b> <button type="button" class="nl4-btn nl4-btn-sm" data-act="pin-encounter" data-npc="${esc(em.pinnedNpc)}">取消</button></div>`
@@ -1015,7 +1043,20 @@ export function mountUi(host, engine) {
                   ${
                     previewCand
                       ? `<div><b>当前命中：</b>${esc(previewCand.npc)}（${esc(previewCand.reason)}${previewCand.location ? ` · @${esc(previewCand.location)}` : ""}）</div>`
-                      : '<div class="nl4-muted">当前暂无触发偶遇（可在下方或随剧情自动命中）</div>'
+                      : `<div class="nl4-muted">${esc(diag.statusText)}</div>`
+                  }
+                  ${
+                    diag.seekingAlerts?.length
+                      ? `<div><span class="nl4-badge nl4-ix-trade">赶路寻人</span> <b>${esc(diag.seekingAlerts.join("、"))}</b> 正动身前往寻找主角</div>`
+                      : ""
+                  }
+                  ${
+                    diag.bossAlerts.length
+                      ? diag.bossAlerts
+                          .slice(0, 3)
+                          .map((b) => `<div><span class="nl4-badge nl4-ix-danger">幕后警戒</span> <b>${esc(b.npc)}</b>：势力关注度 ${esc(b.pressure)} / ${esc(b.threshold)}</div>`)
+                          .join("")
+                      : ""
                   }
                   ${queue.length ? queue.map((q) => `<div><b>[队列] ${esc(q.npc)}</b>：${esc(q.action)}</div>`).join("") : ""}
                 </div>
@@ -1598,6 +1639,13 @@ export function mountUi(host, engine) {
     }
 
     if (act === "toggle-npc") return await engine.toggleNpcTracked(actBtn.dataset.npc);
+    if (act === "set-stance") {
+      const targetNpc = actBtn.dataset.npc || "";
+      const nextStance = actBtn.dataset.stance || "";
+      await engine.setNpcStance(targetNpc, nextStance);
+      notify("info", `已将「${targetNpc}」对主角立场设为：${nextStance}`);
+      return;
+    }
     if (act === "revive-npc") {
       await engine.reviveNpc(actBtn.dataset.npc);
       notify("success", `已复活「${actBtn.dataset.npc}」`);

@@ -1,13 +1,15 @@
-import { KEYS, MAX_INTERACTIONS, MAX_QUEUE, MAX_RUMORS, MAX_TERMINAL_LEDGER, MAX_WORLD_TRENDS } from "./constants.js";
+import { KEYS, MAX_INTERACTIONS, MAX_QUEUE, MAX_RUMORS, MAX_TERMINAL_LEDGER, MAX_WORLD_TRENDS, NPC_STANCES } from "./constants.js";
 import { callSubApi, parseJsonRobust } from "./api.js";
 import { buildClockMainDirectives, isDeceased } from "./clocks.js";
 import {
   detectExplicitOoc,
   detectInSceneNpcs,
+  extractLocationAnchors,
   extractNarrativeForPresence,
   fastHash,
   matchNpcLocationCollision,
-  parseElapsedDays
+  parseElapsedDays,
+  textMentionsNpc
 } from "./text.js";
 import { formatWorldbookEntry } from "./worldbook.js";
 
@@ -137,12 +139,20 @@ function buildLeaveSnapshot(card, floorId, storyTime) {
 }
 
 /**
- * Update lastSeenFloor, lastSeenTime, leaveSnapshot, cooldowns, secretRepeat, and surfaced interactions.
+ * Update lastSeenFloor, lastSeenTime, leaveSnapshot, cooldowns, secretRepeat, bond/hostility/boss metrics, and surfaced interactions.
  * MUST ONLY be called from runUpdateTurn (never from read-only handleBeforeGeneration) so rollbacks stay clean.
  */
 export function updatePresenceAndSnapshots(
   chatState,
-  { inSceneNames = [], floorId = 0, storyTime = "", skipInteractionIds = [] } = {}
+  {
+    inSceneNames = [],
+    floorId = 0,
+    storyTime = "",
+    skipInteractionIds = [],
+    narrativeText = "",
+    latestUserText = "",
+    settings = null
+  } = {}
 ) {
   const meta = ensureEncounterMeta(chatState);
   const prevInSceneSet = new Set(meta.lastInScene || []);
@@ -151,18 +161,42 @@ export function updatePresenceAndSnapshots(
   const curTime = String(storyTime || chatState.storyTime || "").trim();
   const skipIxSet = new Set(Array.isArray(skipInteractionIds) ? skipInteractionIds : []);
 
-  let anyNewArrival = false;
+  const sceneText = [narrativeText, latestUserText].filter(Boolean).join("\n");
+  const hasIntimateBeat = Boolean(sceneText && INTIMATE_INTERACT_RE.test(sceneText));
+  const hasHostileBeat = Boolean(sceneText && HOSTILE_INTERACT_RE.test(sceneText));
+  const playerCalledSet = new Set(latestUserText ? detectInSceneNpcs(latestUserText, chatState.npcs) : []);
+  const freq = settings?.livingWorld?.encounterFrequency || "normal";
+  const bossThreshold = (ENCOUNTER_FREQ_CFG[freq] || ENCOUNTER_FREQ_CFG.normal).bossThreshold || 36;
+
+  let anyUninvitedArrival = false;
+  let hostileMinionArrived = false;
   for (const [name, card] of Object.entries(chatState.npcs || {})) {
     if (!card || card.tracked === false || isDeceased(chatState, name)) continue;
     if (inSceneSet.has(name)) {
-      if (!prevInSceneSet.has(name) && (prevInSceneSet.size > 0 || safeFloor >= 2)) {
-        anyNewArrival = true;
+      const stance = resolveNpcStance(card);
+      if (!prevInSceneSet.has(name)) {
+        if (!playerCalledSet.has(name) && (prevInSceneSet.size > 0 || safeFloor >= 2)) {
+          anyUninvitedArrival = true;
+        }
+        if (stance === "敌对" && !isBossAntagonist(card)) {
+          hostileMinionArrived = true;
+        }
       }
       card.lastSeenFloor = safeFloor;
       if (curTime) card.lastSeenTime = curTime;
       card.leaveSnapshot = buildLeaveSnapshot(card, safeFloor, curTime);
+      delete card.seekingSinceFloor;
       meta.cooldowns[name] = safeFloor;
       if (meta.pinnedNpc === name) meta.pinnedNpc = "";
+
+      if (hasIntimateBeat) {
+        card.bondScore = Math.min(100, (Number(card.bondScore) || 0) + 10);
+        card.intimateTurns = (Number(card.intimateTurns) || 0) + 1;
+      } else if (hasHostileBeat) {
+        card.hostilityScore = Math.min(100, (Number(card.hostilityScore) || 0) + 10);
+      } else if (stance !== "敌对" && stance !== "戒备") {
+        card.bondScore = Math.min(100, (Number(card.bondScore) || 0) + 4);
+      }
 
       const plan = String(card["藏起来的打算"] || "").trim();
       if (!plan || /^(无|没有|暂无|已清空|已解决)$/i.test(plan)) {
@@ -179,6 +213,47 @@ export function updatePresenceAndSnapshots(
       delete meta.secretRepeat[name];
     }
   }
+
+  for (const [name, card] of Object.entries(chatState.npcs || {})) {
+    if (!card || card.tracked === false || isDeceased(chatState, name) || inSceneSet.has(name)) continue;
+    if (!isBossAntagonist(card)) continue;
+    const prevPressure = Number(card.bossPressure) || 0;
+    if (
+      prevPressure >= bossThreshold &&
+      (hostileMinionArrived ||
+        (narrativeText && TROUBLE_CUE_RE.test(narrativeText)) ||
+        (card.bossPeakFloor != null && safeFloor - card.bossPeakFloor >= 2))
+    ) {
+      card.bossPressure = Math.round(prevPressure * 0.25);
+      card.bossLastDispatchFloor = safeFloor;
+      delete card.bossPeakFloor;
+    } else if (narrativeText && PROTAGONIST_RISE_RE.test(narrativeText)) {
+      const touched = textMentionsNpc(narrativeText, name, card.aliases);
+      const nextPressure = Math.min(100, prevPressure + (touched ? 20 : 12));
+      card.bossPressure = nextPressure;
+      if (nextPressure >= bossThreshold && card.bossPeakFloor == null) {
+        card.bossPeakFloor = safeFloor;
+      }
+    } else if (narrativeText && PROTAGONIST_LOW_RE.test(narrativeText) && prevPressure > 0) {
+      card.bossPressure = Math.max(0, prevPressure - 4);
+    }
+  }
+
+  for (const [name, card] of Object.entries(chatState.npcs || {})) {
+    if (!card || card.tracked === false || isDeceased(chatState, name) || inSceneSet.has(name)) continue;
+    if (!isHighBondNpc(card) || isBossAntagonist(card)) continue;
+    if (card.lastSeenFloor == null || safeFloor <= card.lastSeenFloor) continue;
+    const awayTurns = Math.floor((safeFloor - card.lastSeenFloor) / 2);
+    const wait = computeAffectionSeekTurns(name, card, freq);
+    if (
+      awayTurns >= wait.seekTurns &&
+      card.seekingSinceFloor == null &&
+      estimateSoftDistance(card, chatState.playerLocation || "", narrativeText, latestUserText) === "mid"
+    ) {
+      card.seekingSinceFloor = safeFloor;
+    }
+  }
+
   for (const it of chatState.world?.interactions || []) {
     if (!it || skipIxSet.has(it.id) || !Array.isArray(it.npcs)) continue;
     if (!Array.isArray(it.surfacedBy)) it.surfacedBy = [];
@@ -188,7 +263,7 @@ export function updatePresenceAndSnapshots(
       }
     }
   }
-  if (anyNewArrival) {
+  if (anyUninvitedArrival) {
     meta.lastGlobalEncounterFloor = safeFloor;
   }
   meta.lastInScene = Array.from(inSceneSet);
@@ -437,27 +512,33 @@ export function refreshEncounterQueue(chatState, inSceneNames = []) {
 const ENCOUNTER_FREQ_CFG = {
   low: {
     minLeaveFloors: 6,
-    longAwayFloors: 32,
-    longAwayDays: 5,
-    cooldownFloors: 40,
-    globalMinFloors: 24,
-    globalMaxFloors: 36
+    longAwayFloors: 24,
+    longAwayDays: 4,
+    cooldownFloors: 26,
+    globalMinFloors: 20,
+    globalMaxFloors: 30,
+    affectionRange: { clingy: [2, 5], warm: [5, 8], restrained: [7, 11] },
+    bossThreshold: 48
   },
   normal: {
     minLeaveFloors: 4,
-    longAwayFloors: 20,
-    longAwayDays: 3,
-    cooldownFloors: 28,
+    longAwayFloors: 16,
+    longAwayDays: 2,
+    cooldownFloors: 18,
     globalMinFloors: 14,
-    globalMaxFloors: 24
+    globalMaxFloors: 22,
+    affectionRange: { clingy: [1, 3], warm: [3, 6], restrained: [5, 9] },
+    bossThreshold: 36
   },
   high: {
     minLeaveFloors: 2,
-    longAwayFloors: 12,
-    longAwayDays: 2,
-    cooldownFloors: 16,
+    longAwayFloors: 10,
+    longAwayDays: 1,
+    cooldownFloors: 10,
     globalMinFloors: 8,
-    globalMaxFloors: 14
+    globalMaxFloors: 14,
+    affectionRange: { clingy: [1, 2], warm: [2, 4], restrained: [3, 6] },
+    bossThreshold: 24
   }
 };
 
@@ -485,11 +566,181 @@ const DISTANT_LOC_RE = /(出国|外地|出差|千里之外|国外|海外|边境|
 const COHABIT_PRIVATE_ANCHOR_RE =
   /(同居|共住|妻子|太太|老婆|丈夫|老公|未婚妻|伴侣|恋人|女友|男友|室友|合租|女仆|管家|妹妹|姐姐|弟弟|哥哥|家人)/;
 const PRIVATE_MOTIVE_RE =
-  /(夜访|半夜|深夜|偷溜|敲门|查岗|盯梢|跟踪|监视|嫉妒|吃醋|占有|怀疑|去房间|去卧室|找进房|摸进)/;
+  /(夜访|半夜|深夜|偷溜|敲门|查岗|盯梢|跟踪|监视|嫉妒|吃醋|占有|怀疑|去房间|去卧室|找进房|摸进|刺杀|潜入|夜袭)/;
 const CRISIS_MOTIVE_RE = /(救|援|埋伏|偷袭|跟踪|盯梢|赶来|支援|背叛|截杀|增援|解围|接应)/;
 const OPEN_TRANSITION_RE =
   /(出门|走在|街上|路上|路过|前往|逛|茶楼|酒馆|商场|咖啡|公园|大厅|走廊|车站|食堂|集市|市集|散步|买|办事|离开|下楼|转场|次日|第二天|清晨|午后|傍晚)/;
 const ACTIVE_PUBLIC_RE = /(走|逛|买|喝|吃|办|送|等|找|谈|查|巡|路过|外出|出门|采买|打听)/;
+const INTIMATE_INTERACT_RE =
+  /(亲吻|拥抱|相拥|怀里|抱紧|牵手|十指相扣|贴近|缠绵|依偎|靠在怀里|耳鬓厮磨|同床|亲昵|轻吻|吻了|吻住|爱抚|心疼|撒娇|告白|爱意|温存|同眠|喘息|脖颈|锁骨|发软|失神|沦陷|臣服|抵在|压在|体温|贴紧|轻颤|余韵|渴求|纠缠)/;
+const HOSTILE_INTERACT_RE =
+  /(交手|拔刀|挥剑|攻击|刺杀|偷袭|威胁|逼问|冷笑|嘲讽|背叛|出卖|敌意|杀意|打斗|厮杀|结仇|抢夺|截杀|翻脸|下毒|陷阱|追杀|恶狠狠|怒斥|挑衅)/;
+const PROTAGONIST_RISE_RE =
+  /(突破|晋级|升级|大胜|击败|斩杀|击退|扬名|闻名|声名|封赏|夺得|拿下|宝物|秘籍|立功|建功|扩张|掌控|接管|结盟|获胜|大获全胜|风头|轰动|赏金|通缉|打脸|洗劫|端了|灭了|声威|崛起)/;
+const PROTAGONIST_LOW_RE = /(重伤|落魄|逃亡|躲藏|隐藏行迹|低调|蛰伏|狼狈|逃跑|败退)/;
+const TROUBLE_CUE_RE =
+  /(手下|杂兵|眼线|杀手|堵路|找麻烦|挑衅|埋伏|伏击|试探|来者不善|拦住|黑衣|爪牙|帮众|教众|警告|刺客|盯梢)/;
+const CLOSE_BOND_ANCHOR_RE =
+  /(恋人|伴侣|妻子|太太|老婆|丈夫|老公|未婚妻|女友|男友|爱人|暗恋|爱慕|倾心|青梅竹马|同居|共住|心悦|贴身|知己)/;
+const CLINGY_TEMPER_RE = /(粘人|黏人|占有|病娇|直球|撒娇|依赖|患得患失|热切|吃醋|离不开|渴求|彻底沦陷)/;
+const RESTRAINED_TEMPER_RE = /(傲娇|高冷|清冷|克制|嘴硬|矜持|骄傲|隐忍|宿敌|厌恶|戒备|圣洁|羞耻|挣扎|抗拒|冷漠|疏离)/;
+const HOSTILE_CARD_RE = /(敌人|反派|仇敌|宿敌|死敌|对头|追杀|复仇|敌意|杀意|除掉主角|报复主角|暗杀|截杀|邪教|魔教|黑帮头目|反派首领)/;
+const GUARDED_CARD_RE = /(戒备|算计|利益至上|利己|冷漠|势利|多疑|防备|精明|老谋深算|商贾|政敌|竞争对手)/;
+const BOSS_ARCHETYPE_RE =
+  /(首领|教主|帮主|宗主|魔王|城主|家主|头目|领主|幕后|boss|大反派|总坛|总部|老巢|魔宫|王座|掌门|寨主|党魁|会长|统领|元帅|大将)/i;
+const ACTIVE_HUNTER_RE = /(追杀|复仇|报复|截杀|暗杀|除掉|找麻烦|堵路|猎杀|赏金|盯梢|追捕|讨债|雪恨|清算)/;
+const SEEKING_TRAVEL_RE = /(出发|动身|出门|赶往|赶来|寻找|找主角|寻人|去见|去找|打听.{0,6}下落|在路上|往.{0,6}赶去)/;
+
+export function computeEffectiveBond(card) {
+  if (!card || typeof card !== "object") return 0;
+  const base = Number(card.bondScore) || 0;
+  const anchorBonus = CLOSE_BOND_ANCHOR_RE.test(String(card["身份锚点"] || "")) ? 16 : 0;
+  return Math.min(100, base + anchorBonus);
+}
+
+export function isHighBondNpc(card) {
+  if (!card || typeof card !== "object") return false;
+  return (
+    card["对主角立场"] === "亲密" ||
+    computeEffectiveBond(card) >= 24 ||
+    (Number(card.intimateTurns) || 0) >= 2
+  );
+}
+
+export function classifyBondTemperament(card) {
+  const blob = `${card?.["身份锚点"] || ""} ${card?.["心事"] || ""} ${card?.["当前状态"] || ""}`;
+  if (CLINGY_TEMPER_RE.test(blob)) return "clingy";
+  if (RESTRAINED_TEMPER_RE.test(blob)) return "restrained";
+  return "warm";
+}
+
+export function resolveNpcStance(card) {
+  if (!card || typeof card !== "object") return "中立";
+  if (NPC_STANCES.includes(card["对主角立场"])) return card["对主角立场"];
+  const h = Number(card.hostilityScore) || 0;
+  const b = computeEffectiveBond(card);
+  const it = Number(card.intimateTurns) || 0;
+  const blob = `${card["身份锚点"] || ""} ${card["心事"] || ""} ${card["藏起来的打算"] || ""} ${card["当前目标"] || ""}`;
+  if ((h >= 20 || HOSTILE_CARD_RE.test(blob)) && b < h + 16 && it < 3) return "敌对";
+  if (GUARDED_CARD_RE.test(blob) && b < 20 && it < 2) return "戒备";
+  if (isHighBondNpc(card)) return "亲密";
+  return "中立";
+}
+
+export function isBossAntagonist(card) {
+  if (!card || typeof card !== "object") return false;
+  if (resolveNpcStance(card) !== "敌对") return false;
+  const ownAnchor = String(card["身份锚点"] || "").replace(
+    /(?:听命于?|效忠于?|追随|隶属于?|奉命于?|受命于?)[\u4e00-\u9fffa-zA-Z0-9]{1,14}(?:的|之)?/g,
+    ""
+  );
+  const blob = `${ownAnchor} ${card["位置"] || ""} ${card["当前目标"] || ""}`;
+  return BOSS_ARCHETYPE_RE.test(blob);
+}
+
+/**
+ * Compute deterministic Swipe-safe per-separation random wait turns based on NPC temperament & frequency tier.
+ */
+export function computeAffectionSeekTurns(name, card, freq = "normal") {
+  const cfg = ENCOUNTER_FREQ_CFG[freq] || ENCOUNTER_FREQ_CFG.normal;
+  const temper = classifyBondTemperament(card);
+  const [minT, maxT] = cfg.affectionRange?.[temper] || [3, 6];
+  const span = maxT - minT + 1;
+  const seed = `${name}|${card?.lastSeenFloor ?? -1}|${temper}|${freq}`;
+  const num = parseInt(fastHash(seed), 36);
+  const seekTurns = span <= 1 ? minT : minT + (Number.isFinite(num) ? Math.abs(num) % span : 0);
+  return {
+    temperament: temper,
+    minTurns: minT,
+    maxTurns: maxT,
+    seekTurns,
+    phase1Turns: Math.max(1, Math.floor(seekTurns / 2))
+  };
+}
+
+/**
+ * 3-tier soft spatial distance ("near" | "mid" | "far") to avoid off-stage teleporting without locking up encounters.
+ */
+export function estimateSoftDistance(card, playerLocation = "", recentReply = "", latestUserText = "") {
+  const npcLoc = String(card?.["位置"] || "").trim();
+  const busyBlob = `${card?.["当前在做"] || ""}${card?.["当前状态"] || ""}`;
+  if (DISTANT_LOC_RE.test(npcLoc) || BUSY_OR_UNREACHABLE_RE.test(busyBlob)) return "far";
+  const cleanPlayerLoc = String(playerLocation || "").trim();
+  if (!cleanPlayerLoc || !npcLoc) return "near";
+  if (/(主角|同居|共住|同院|隔壁|楼下|楼上|家门口|家中|家里)/.test(npcLoc)) return "near";
+  if (matchNpcLocationCollision("", card, recentReply, latestUserText, "", cleanPlayerLoc).matched) return "near";
+  const npcAnchors = extractLocationAnchors(npcLoc);
+  const pAnchors = extractLocationAnchors(cleanPlayerLoc);
+  if (npcAnchors.some((a) => pAnchors.includes(a)) || npcLoc.includes(cleanPlayerLoc) || cleanPlayerLoc.includes(npcLoc)) {
+    return "near";
+  }
+  return "mid";
+}
+
+/**
+ * Strictly anti-omniscient off-stage emotional & travel nudges for high-bond NPCs (NEVER leaks playerLocation or companions).
+ */
+export function formatHighBondOffstageHints(chatState, currentFloor = 0, settings = null, inSceneNames = []) {
+  const freq = settings?.livingWorld?.encounterFrequency || "normal";
+  if (freq === "off") return "";
+  const inSceneSet = new Set(inSceneNames || []);
+  const safeFloor = Number.isFinite(Number(currentFloor)) ? Number(currentFloor) : 0;
+
+  const entries = [];
+  for (const [name, card] of Object.entries(chatState?.npcs || {})) {
+    if (!card || card.tracked === false || isDeceased(chatState, name) || inSceneSet.has(name)) continue;
+    if (!isHighBondNpc(card) || isBossAntagonist(card)) continue;
+    const stance = resolveNpcStance(card);
+    if (stance === "敌对" && (Number(card.intimateTurns) || 0) < 2) continue;
+    if (card.lastSeenFloor == null || safeFloor <= card.lastSeenFloor) continue;
+    if (BUSY_OR_UNREACHABLE_RE.test(`${card["当前在做"] || ""}${card["当前状态"] || ""}`)) continue;
+    if (DISTANT_LOC_RE.test(String(card["位置"] || ""))) continue;
+
+    const awayTurns = Math.floor((safeFloor - card.lastSeenFloor) / 2);
+    const wait = computeAffectionSeekTurns(name, card, freq);
+    if (awayTurns < wait.phase1Turns) continue;
+
+    const temper = wait.temperament;
+    const dist = estimateSoftDistance(card, chatState.playerLocation || "");
+    const matureFidelity =
+      (Number(card.intimateTurns) || 0) >= 2
+        ? "（该角色在正文中与主角已频繁涉及亲密/纠缠互动：其独处等待时的私密心绪与私人举动请完全忠于自身性格、既有正文尺度与世界书基调由你自主决定，不必机械洁癖化；若无成人向基调则保持克制日常。）"
+        : "";
+
+    let hint = "";
+    if (awayTurns >= wait.seekTurns) {
+      if (dist === "mid") {
+        hint =
+          temper === "clingy"
+            ? `${name}（与主角高亲密 · 粘人直球 · 距离较远待启程）：已离场约 ${awayTurns} 轮，等待耐性耗尽，请在本轮将她的「当前在做 / 位置 / 接下来想做」自然推进为收拾出门、动身寻找或四处打听主角动向（严禁剧透主角此刻具体所在）。`
+            : temper === "restrained"
+              ? `${name}（深藏牵挂 · 克制嘴硬型 · 距离较远待启程）：已离场约 ${awayTurns} 轮，终于按捺不住，请将她本轮的「当前在做 / 位置 / 接下来想做」推进为找个蹩脚由头动身走出原处、沿路寻找或暗中探看主角方向（严禁透露主角实际位置）。`
+              : `${name}（与主角高亲密 · 温和型 · 距离较远待启程）：已离场约 ${awayTurns} 轮，惦记日深，请将她本轮的「当前在做 / 位置 / 接下来想做」推进为忙完手头事出门动身去寻找主角、看看主角在干什么（严禁剧透主角行踪）。`;
+      } else {
+        hint =
+          temper === "clingy"
+            ? `${name}（与主角高亲密 · 粘人直球）：已单独离场约 ${awayTurns} 轮，思念焦躁已藏不住，随时准备直接找去见主角、看看主角在干什么（严禁提前知晓主角身在何处）。`
+            : temper === "restrained"
+              ? `${name}（与主角亲密或有过深度纠缠 · 克制嘴硬型）：已离场约 ${awayTurns} 轮，虽嘴上或人设强作矜持，却频频走神压不住念头，正盘算找借口去暗中瞧一眼主角近况（严禁剧透主角行踪）。`
+              : `${name}（与主角高亲密 · 温和型）：已离场约 ${awayTurns} 轮，心里越来越惦记，打算忙完眼下事就找机会顺路去见主角、看看主角在干什么（严禁提前知晓主角所在）。`;
+      }
+    } else {
+      hint =
+        temper === "clingy"
+          ? `${name}（牵挂主角 · 粘人型）：离开主角约 ${awayTurns} 轮，心绪焦躁坐立不安，独处等待时的具体举动请贴合其粘人性格与既有剧情自然演绎。${matureFidelity}`
+          : temper === "restrained"
+            ? `${name}（深藏牵挂 · 克制型）：离开主角约 ${awayTurns} 轮，表面仍极力维持镇定矜持，却总在闲暇时分心想起主角、内心暗自隐忍或烦躁。${matureFidelity}`
+            : `${name}（牵挂主角 · 温和型）：离开主角约 ${awayTurns} 轮，忙自己事的间隙会不自觉走神想起主角、心事里流露想念。${matureFidelity}`;
+    }
+    entries.push({ score: computeEffectiveBond(card) + awayTurns * 2, line: `- ${hint}` });
+  }
+
+  entries.sort((a, b) => b.score - a.score);
+  return entries
+    .slice(0, 3)
+    .map((x) => x.line)
+    .join("\n");
+}
 const DOMAIN_KEYWORDS = [
   "城北", "城南", "城东", "城西", "医院", "药铺", "医馆", "公司", "学校", "校园", "教室",
   "图书馆", "酒馆", "茶楼", "客栈", "咖啡", "酒吧", "商场", "集市", "市场", "夜市", "码头",
@@ -622,6 +873,8 @@ export function checkNpcSceneEligibility(chatState, name, card, sceneCtx, { inSc
       `${card["藏起来的打算"] || ""} ${card["接下来想做"] || ""} ${card["心事"] || ""}`
     );
     const hasInSceneTie = (inSceneNames || []).some((n) => n && n !== name && fit.cardBlob.includes(n));
+    const stance = resolveNpcStance(card);
+    const isHighBond = !DISTANT_LOC_RE.test(loc) && isHighBondNpc(card) && stance !== "敌对";
 
     if (hasInSceneTie || fit.hasDramaticIx) {
       return {
@@ -631,12 +884,16 @@ export function checkNpcSceneEligibility(chatState, name, card, sceneCtx, { inSc
         reason: fit.reasons[0] ? `${fit.reasons[0]}（修罗场契机）` : "与在场对象有关联（修罗场契机）"
       };
     }
-    if (isSharedHome || hasPrivateMotive) {
+    if (isSharedHome || hasPrivateMotive || isHighBond) {
       return {
         eligible: true,
         score: fit.score + 10,
         tag: "dramatic",
-        reason: isSharedHome ? "同住/伴侣夜访或折返契机" : "暗藏夜访或查岗意图"
+        reason: isSharedHome
+          ? "同住/伴侣夜访或折返契机"
+          : hasPrivateMotive
+            ? "暗藏夜访或查岗意图"
+            : "与主角亲密牵挂，深夜来访或偷偷探看契机"
       };
     }
     return { eligible: false, score: 0, tag: "", reason: "" };
@@ -664,19 +921,20 @@ export function checkNpcSceneEligibility(chatState, name, card, sceneCtx, { inSc
 }
 
 /**
- * Select at most ONE natural encounter candidate with cooldowns & scene-aware eligibility screening.
- * Priority: 1) Manual pinnedNpc -> 2) Homecoming / same-place collision -> 3) Pending approach queue -> 4) Long-away reunion.
+ * Select at most ONE natural encounter candidate with cooldowns, stance/temperament/boss logic, and scene-aware eligibility screening.
+ * Priority: 1) Manual pinnedNpc -> 2) Homecoming / Same-place / Same-area collision -> 3) Approach queue -> 3.5) High-bond seeking -> 3.6) Boss dispatch -> 3.7) Hostile stalk -> 4) Long-away reunion.
  */
 export function selectBestEncounterCandidate(
   chatState,
   settings,
-  { recentReply = "", latestUserText = "", inSceneNames = [], currentFloor = 0, playerName = "" } = {}
+  { recentReply = "", latestUserText = "", inSceneNames = [], currentFloor = 0, playerName = "", playerLocation = "" } = {}
 ) {
   const meta = ensureEncounterMeta(chatState);
   const blockedSet = new Set(meta.blockedNpcs || []);
   const inSceneSet = new Set(inSceneNames);
   const freq = settings?.livingWorld?.encounterFrequency || "normal";
   const safeFloor = Number.isFinite(Number(currentFloor)) ? Number(currentFloor) : 0;
+  const effectivePlayerLoc = String(playerLocation || chatState?.playerLocation || "").trim();
 
   const isEligible = (name) => {
     const card = chatState?.npcs?.[name];
@@ -688,6 +946,7 @@ export function selectBestEncounterCandidate(
     return {
       npc: meta.pinnedNpc,
       kind: "pinned",
+      stance: resolveNpcStance(card),
       reason: "已设为下轮优先偶遇",
       location: String(card["位置"] || "").trim(),
       reunion: buildReunionDeltaSummary(chatState, meta.pinnedNpc, safeFloor)
@@ -696,43 +955,84 @@ export function selectBestEncounterCandidate(
 
   if (freq === "off") return null;
   const cfg = ENCOUNTER_FREQ_CFG[freq] || ENCOUNTER_FREQ_CFG.normal;
+  const sceneCtx = classifySceneContext(recentReply, latestUserText, inSceneNames);
 
-  const passesCooldown = (name, minLeaveOverride = null) => {
-    const lastCd = meta.cooldowns?.[name];
-    if (lastCd != null && safeFloor - lastCd < cfg.cooldownFloors) return false;
+  const passesMinLeave = (name, minLeave) => {
     const card = chatState.npcs?.[name];
     if (card?.lastSeenFloor != null) {
-      const reqLeave = minLeaveOverride != null ? minLeaveOverride : cfg.minLeaveFloors;
-      if (safeFloor - card.lastSeenFloor < reqLeave) return false;
+      if (safeFloor - card.lastSeenFloor < minLeave) return false;
     }
     return true;
   };
 
-  // 2. Ownership-aware location collision (high-causality direct pass-through; homecoming prioritized over same_place)
+  const passesCooldown = (name, cooldownOverride = null) => {
+    const reqCd = cooldownOverride != null ? cooldownOverride : cfg.cooldownFloors;
+    const lastCd = meta.cooldowns?.[name];
+    if (lastCd != null && safeFloor - lastCd < reqCd) return false;
+    return passesMinLeave(name, cfg.minLeaveFloors);
+  };
+
+  // 2. Ownership-aware & area-fuzzy location collision (homecoming > same_place > same_area)
   let samePlaceHit = null;
+  let sameAreaHit = null;
   for (const [name, card] of Object.entries(chatState.npcs || {})) {
     if (!isEligible(name)) continue;
-    const col = matchNpcLocationCollision(name, card, recentReply, latestUserText, playerName);
+    const col = matchNpcLocationCollision(name, card, recentReply, latestUserText, playerName, effectivePlayerLoc);
     if (!col.matched) continue;
-    const minLeave = col.kind === "homecoming" ? 1 : cfg.minLeaveFloors;
-    if (!passesCooldown(name, minLeave)) continue;
-    const cand = {
-      npc: name,
-      kind: col.kind,
-      reason: col.kind === "homecoming" ? "回家照面" : "同地擦肩",
-      location: col.location,
-      reunion: buildReunionDeltaSummary(chatState, name, safeFloor)
-    };
-    if (col.kind === "homecoming") return cand;
-    if (!samePlaceHit) samePlaceHit = cand;
+    const stance = resolveNpcStance(card);
+    if (col.kind === "homecoming") {
+      if (!passesMinLeave(name, 1)) continue;
+      return {
+        npc: name,
+        kind: "homecoming",
+        stance,
+        matchedAnchor: col.matchedAnchor || "",
+        reason: "回家照面",
+        location: col.location,
+        sceneMode: sceneCtx.mode,
+        doorLocked: sceneCtx.doorLocked,
+        reunion: buildReunionDeltaSummary(chatState, name, safeFloor)
+      };
+    }
+    if (col.kind === "same_place") {
+      if (!passesMinLeave(name, 2)) continue;
+      if (!samePlaceHit) {
+        samePlaceHit = {
+          npc: name,
+          kind: "same_place",
+          stance,
+          matchedAnchor: col.matchedAnchor || "",
+          reason: stance === "敌对" ? "狭路同地碰面" : "同地擦肩",
+          location: col.location,
+          sceneMode: sceneCtx.mode,
+          doorLocked: sceneCtx.doorLocked,
+          reunion: buildReunionDeltaSummary(chatState, name, safeFloor)
+        };
+      }
+    } else if (col.kind === "same_area") {
+      if (sceneCtx.mode === "crowded" || sceneCtx.mode === "intimate_or_sleep") continue;
+      if (!passesMinLeave(name, cfg.minLeaveFloors)) continue;
+      if (!sameAreaHit) {
+        sameAreaHit = {
+          npc: name,
+          kind: "same_area",
+          stance,
+          matchedAnchor: col.matchedAnchor || "",
+          reason: stance === "敌对" ? `同涉「${col.matchedAnchor || "该区域"}」狭路碰头` : `同在「${col.matchedAnchor || "该区域"}」一带活动`,
+          location: col.location,
+          sceneMode: sceneCtx.mode,
+          doorLocked: sceneCtx.doorLocked,
+          reunion: buildReunionDeltaSummary(chatState, name, safeFloor)
+        };
+      }
+    }
   }
   if (samePlaceHit) return samePlaceHit;
+  if (sameAreaHit) return sameAreaHit;
 
-  // Scene classification & eligibility screening (never blanket-block sleep/intimate; screen unrelated NPCs out!)
-  const sceneCtx = classifySceneContext(recentReply, latestUserText, inSceneNames);
   if (sceneCtx.mode === "crowded") return null;
 
-  // Enforce jittered global encounter cooldown before passive approach / reunion encounters
+  // Enforce jittered global encounter cooldown before passive encounters
   if (meta.lastGlobalEncounterFloor >= 0) {
     const salt = chatState.storyTime || String(Object.keys(chatState.npcs || {}).length);
     const neededGap = computeGlobalEncounterGap(meta, cfg, salt);
@@ -748,6 +1048,7 @@ export function selectBestEncounterCandidate(
     if (!q || q.status !== "pending" || !isEligible(q.npc)) continue;
     if (!passesCooldown(q.npc)) continue;
     const card = chatState.npcs[q.npc];
+    if (isBossAntagonist(card)) continue;
     const elig = checkNpcSceneEligibility(chatState, q.npc, card, sceneCtx, { inSceneNames, playerName });
     if (!elig.eligible) continue;
     if (elig.score > bestApproachScore) {
@@ -755,6 +1056,7 @@ export function selectBestEncounterCandidate(
       bestApproach = {
         npc: q.npc,
         kind: "approach",
+        stance: resolveNpcStance(card),
         reason: elig.reason ? `${q.action}（${elig.reason}）` : q.action,
         location: String(card["位置"] || "").trim(),
         sceneMode: sceneCtx.mode,
@@ -766,11 +1068,144 @@ export function selectBestEncounterCandidate(
   }
   if (bestApproach) return bestApproach;
 
-  // 4. Long-away reunion candidate (screened by scene eligibility; open mode requires fit score >= 2)
+  // 3.5 High-bond NPC affection seeking / sneaking a look (3-temperament random wait range + 3-tier soft-distance buffer)
+  let bestAffection = null;
+  let bestAffectionScore = -1;
+  for (const [name, card] of Object.entries(chatState.npcs || {})) {
+    if (!isEligible(name)) continue;
+    if (!isHighBondNpc(card) || isBossAntagonist(card)) continue;
+    const stance = resolveNpcStance(card);
+    if (stance === "敌对" && (Number(card.intimateTurns) || 0) < 2) continue;
+    if (card.lastSeenFloor == null || safeFloor <= card.lastSeenFloor) continue;
+
+    const dist = estimateSoftDistance(card, effectivePlayerLoc, recentReply, latestUserText);
+    if (dist === "far") continue;
+
+    const awayTurns = Math.floor((safeFloor - card.lastSeenFloor) / 2);
+    const wait = computeAffectionSeekTurns(name, card, freq);
+    if (awayTurns < wait.seekTurns) continue;
+    if (!passesCooldown(name, Math.max(cfg.minLeaveFloors, wait.seekTurns * 2))) continue;
+
+    if (dist === "mid") {
+      const moveBlob = `${card["当前在做"] || ""} ${card["接下来想做"] || ""}`;
+      const alreadyTraveled =
+        (card.seekingSinceFloor != null && safeFloor - card.seekingSinceFloor >= 2) ||
+        (SEEKING_TRAVEL_RE.test(moveBlob) && awayTurns >= wait.seekTurns + 1);
+      if (!alreadyTraveled) continue;
+    }
+
+    const elig = checkNpcSceneEligibility(chatState, name, card, sceneCtx, { inSceneNames, playerName });
+    if (!elig.eligible) continue;
+
+    const score = computeEffectiveBond(card) + awayTurns * 4 + elig.score * 2;
+    if (score > bestAffectionScore) {
+      bestAffectionScore = score;
+      bestAffection = {
+        npc: name,
+        kind: "affection_seek",
+        stance,
+        temperament: wait.temperament,
+        waitTarget: wait.seekTurns,
+        awayTurns,
+        travelArrived: dist === "mid",
+        reason:
+          dist === "mid"
+            ? `与主角关系亲密，离场约 ${awayTurns} 轮并已动身沿途寻来，此刻恰好赶到附近想看看主角在干什么`
+            : `与主角关系亲密且已隔约 ${awayTurns} 轮未见，思念积攒后想顺路找来或偷偷看看主角在干什么`,
+        location: String(card["位置"] || "").trim(),
+        sceneMode: sceneCtx.mode,
+        doorLocked: sceneCtx.doorLocked,
+        dramaticTag: elig.tag,
+        reunion: buildReunionDeltaSummary(chatState, name, safeFloor)
+      };
+    }
+  }
+  if (bestAffection) return bestAffection;
+
+  // 3.6 Sitting Boss pressure dispatch (sends hostile minion NPC or unnamed faction henchmen/spies instead of Boss wandering streets)
+  let bestDispatch = null;
+  let bestDispatchPressure = -1;
+  for (const [bossName, bossCard] of Object.entries(chatState.npcs || {})) {
+    if (!isEligible(bossName) || !isBossAntagonist(bossCard)) continue;
+    const pressure = Number(bossCard.bossPressure) || 0;
+    if (pressure < cfg.bossThreshold) continue;
+    const lastDispatch = Number.isFinite(Number(bossCard.bossLastDispatchFloor))
+      ? Number(bossCard.bossLastDispatchFloor)
+      : -999;
+    if (safeFloor - lastDispatch < cfg.cooldownFloors) continue;
+
+    if (pressure > bestDispatchPressure) {
+      bestDispatchPressure = pressure;
+      let minionNpc = "";
+      let bestMinionScore = -1;
+      for (const [mName, mCard] of Object.entries(chatState.npcs || {})) {
+        if (mName === bossName || !isEligible(mName) || isBossAntagonist(mCard)) continue;
+        if (resolveNpcStance(mCard) !== "敌对") continue;
+        if (BUSY_OR_UNREACHABLE_RE.test(`${mCard["当前在做"] || ""}${mCard["当前状态"] || ""}`)) continue;
+        const mBlob = `${mCard["身份锚点"] || ""} ${mCard["当前目标"] || ""} ${mCard["接下来想做"] || ""}`;
+        const mScore = mBlob.includes(bossName) ? 10 : 3;
+        if (mScore > bestMinionScore) {
+          bestMinionScore = mScore;
+          minionNpc = mName;
+        }
+      }
+      bestDispatch = {
+        npc: minionNpc || bossName,
+        bossNpc: bossName,
+        minionNpc,
+        kind: "boss_dispatch",
+        stance: "敌对",
+        pressure,
+        threshold: cfg.bossThreshold,
+        reason: `主角近日风头渐盛（幕后警戒度 ${pressure}/${cfg.bossThreshold}），「${bossName}」遂派手下或眼线前去试探/找麻烦`,
+        location: String(bossCard["位置"] || "").trim(),
+        sceneMode: sceneCtx.mode,
+        doorLocked: sceneCtx.doorLocked
+      };
+    }
+  }
+  if (bestDispatch) return bestDispatch;
+
+  // 3.7 Active hostile hunter / rival stalking
+  let bestHostile = null;
+  let bestHostileScore = -1;
+  for (const [name, card] of Object.entries(chatState.npcs || {})) {
+    if (!isEligible(name) || isBossAntagonist(card)) continue;
+    if (resolveNpcStance(card) !== "敌对") continue;
+    const planBlob = `${card["藏起来的打算"] || ""} ${card["接下来想做"] || ""} ${card["当前目标"] || ""}`;
+    const isActiveHunter = ACTIVE_HUNTER_RE.test(planBlob) || (Number(card.hostilityScore) || 0) >= 24;
+    if (!isActiveHunter) continue;
+    if (BUSY_OR_UNREACHABLE_RE.test(`${card["当前在做"] || ""}${card["当前状态"] || ""}`)) continue;
+    if (DISTANT_LOC_RE.test(String(card["位置"] || ""))) continue;
+    if (!passesCooldown(name)) continue;
+
+    if (sceneCtx.mode === "intimate_or_sleep") {
+      if (!/(刺杀|暗杀|潜入|夜袭)/.test(planBlob)) continue;
+    }
+    const fit = scoreNpcSceneFit(chatState, name, card, { focusText: sceneCtx.focusText, inSceneNames });
+    const score = (Number(card.hostilityScore) || 0) + fit.score;
+    if (score > bestHostileScore) {
+      bestHostileScore = score;
+      bestHostile = {
+        npc: name,
+        kind: "hostile_stalk",
+        stance: "敌对",
+        reason: `对主角心怀敌意且正盯梢/追查动向（非降智硬送人头，视安全度与时机盯梢/试探/截杀）`,
+        location: String(card["位置"] || "").trim(),
+        sceneMode: sceneCtx.mode,
+        doorLocked: sceneCtx.doorLocked,
+        dramaticTag: sceneCtx.mode === "intimate_or_sleep" ? "dramatic" : sceneCtx.mode === "high_tension" ? "crisis" : "",
+        reunion: buildReunionDeltaSummary(chatState, name, safeFloor)
+      };
+    }
+  }
+  if (bestHostile) return bestHostile;
+
+  // 4. Long-away reunion candidate (screened by scene eligibility; open mode requires fit score >= 2; skip sitting Boss)
   let bestReunion = null;
   let bestScore = -1;
   for (const [name, card] of Object.entries(chatState.npcs || {})) {
-    if (!isEligible(name) || !passesCooldown(name)) continue;
+    if (!isEligible(name) || !passesCooldown(name) || isBossAntagonist(card)) continue;
     if (BUSY_OR_UNREACHABLE_RE.test(`${card["当前在做"] || ""}${card["当前状态"] || ""}`)) continue;
     const reunion = buildReunionDeltaSummary(chatState, name, safeFloor);
     if (!reunion || !reunion.lines.length) continue;
@@ -784,6 +1219,7 @@ export function selectBestEncounterCandidate(
       bestReunion = {
         npc: name,
         kind: "reunion",
+        stance: resolveNpcStance(card),
         reason: elig.reason ? `${elig.tag ? "戏剧重逢" : "久别重逢"} · ${elig.reason}` : "久别自然重逢",
         location: String(card["位置"] || "").trim(),
         sceneMode: sceneCtx.mode,
@@ -794,6 +1230,53 @@ export function selectBestEncounterCandidate(
     }
   }
   return bestReunion;
+}
+
+/**
+ * Compute transparent encounter status diagnostics & Boss pressure alerts for UI display.
+ */
+export function diagnoseEncounterStatus(chatState, settings, opts = {}) {
+  const candidate = selectBestEncounterCandidate(chatState, settings, opts);
+  const freq = settings?.livingWorld?.encounterFrequency || "normal";
+  const cfg = ENCOUNTER_FREQ_CFG[freq] || ENCOUNTER_FREQ_CFG.normal;
+  const meta = ensureEncounterMeta(chatState);
+  const safeFloor = Number.isFinite(Number(opts.currentFloor)) ? Number(opts.currentFloor) : 0;
+
+  const bossAlerts = [];
+  const seekingAlerts = [];
+  for (const [name, card] of Object.entries(chatState?.npcs || {})) {
+    if (!card || card.tracked === false || isDeceased(chatState, name)) continue;
+    if (card.seekingSinceFloor != null && !(opts.inSceneNames || []).includes(name)) {
+      seekingAlerts.push(name);
+    }
+    if (!isBossAntagonist(card)) continue;
+    const pressure = Number(card.bossPressure) || 0;
+    if (pressure > 0) {
+      bossAlerts.push({ npc: name, pressure, threshold: cfg.bossThreshold });
+    }
+  }
+  bossAlerts.sort((a, b) => b.pressure - a.pressure);
+
+  if (candidate) return { candidate, statusText: "", bossAlerts, seekingAlerts };
+  if (freq === "off") return { candidate: null, statusText: "偶遇频率已设为「关」（仅手动优先可触发）", bossAlerts, seekingAlerts };
+  if (Array.isArray(opts.inSceneNames) && opts.inSceneNames.length >= 3) {
+    return { candidate: null, statusText: "当前在场角色已有 3 位以上，暂不额外加人", bossAlerts, seekingAlerts };
+  }
+  if (meta.lastGlobalEncounterFloor >= 0) {
+    const salt = chatState.storyTime || String(Object.keys(chatState.npcs || {}).length);
+    const neededGap = computeGlobalEncounterGap(meta, cfg, salt);
+    const remFloors = neededGap - (safeFloor - meta.lastGlobalEncounterFloor);
+    if (remFloors > 0) {
+      return {
+        candidate: null,
+        statusText: `全局喘息中（约还差 ${Math.max(1, Math.ceil(remFloors / 2))} 轮；回家/同地仍可直接触发）`,
+        bossAlerts,
+        seekingAlerts
+      };
+    }
+  }
+  const travelHint = seekingAlerts.length ? `（${seekingAlerts.join("、")} 因相距较远正动身沿途寻来）` : "";
+  return { candidate: null, statusText: `暂无满足离场回合/地点/亲密或敌对条件的候选角色${travelHint}`, bossAlerts, seekingAlerts };
 }
 
 /**
@@ -1056,6 +1539,26 @@ export function buildStagePromptInjection(chatState, settings, context = {}) {
     }
   }
 
+  // 1.5 Named anti-sycophancy stance locks for in-scene guarded / hostile NPCs
+  const stanceLockLines = [];
+  if (!isContinue && inScene.length) {
+    for (const name of inScene) {
+      const card = chatState.npcs?.[name];
+      if (!card || card.tracked === false || isDeceased(chatState, name)) continue;
+      const stance = resolveNpcStance(card);
+      if (stance === "敌对") {
+        stanceLockLines.push(
+          `- 【${name} · 敌对立场锁】：对主角抱有明确敌意、利益死结或轻蔑算计。严禁被几句嘴炮、示弱或小恩小惠当场感化、原谅或倒戈；即使表面暂且微笑周旋，底色也必是利用、试探、狮子大开口或伺机反制，绝不白送情报或主动兜底。`
+        );
+      } else if (stance === "戒备") {
+        stanceLockLines.push(
+          `- 【${name} · 戒备立场锁】：只认实际筹码与自身利害，严禁无端自来熟或免费效劳；无对等利益时自然推脱、抬价或留一手。`
+        );
+      }
+      if (stanceLockLines.length >= 3) break;
+    }
+  }
+
   // 2. In-scene secret scripts with anti-repeat circuit breaker (suppressed after >= 3 unchanged in-scene turns)
   const secretLines = [];
   if (settings.livingWorld?.secretScriptEnabled !== false && inScene.length) {
@@ -1103,11 +1606,18 @@ export function buildStagePromptInjection(chatState, settings, context = {}) {
           latestUserText,
           inSceneNames: inScene,
           currentFloor,
-          playerName
+          playerName,
+          playerLocation: chatState.playerLocation || ""
         })
       : null;
 
-  if (!returningLines.length && !secretLines.length && !interactionRippleLines.length && !encounter) {
+  if (
+    !returningLines.length &&
+    !stanceLockLines.length &&
+    !secretLines.length &&
+    !interactionRippleLines.length &&
+    !encounter
+  ) {
     return "";
   }
 
@@ -1120,6 +1630,12 @@ export function buildStagePromptInjection(chatState, settings, context = {}) {
   if (returningLines.length) {
     blocks.push(
       "【重逢可见变化（自然带入细节，勿生硬报幕）】\n" + returningLines.join("\n")
+    );
+  }
+
+  if (stanceLockLines.length) {
+    blocks.push(
+      "【在场角色对主角立场锁定（严防无底线亲人洗白）】\n" + stanceLockLines.join("\n")
     );
   }
 
@@ -1141,33 +1657,82 @@ export function buildStagePromptInjection(chatState, settings, context = {}) {
 
   if (encounter) {
     const deltaNote = encounter.reunion?.compactText ? `（${encounter.reunion.compactText}）` : "";
-    if (encounter.kind === "homecoming") {
+    const hostileTag = encounter.stance === "敌对" ? "（注意该角色当前对主角持「敌对」立场，绝不热络寒暄！）" : "";
+    if (encounter.kind === "pinned") {
+      blocks.push(
+        "【玩家指定本轮偶遇（高优先自然切入）】\n" +
+          `- 请在本轮顺着当前剧情节奏自然安排「${encounter.npc}」${encounter.location ? `（@${encounter.location}）` : ""}登场或照面${deltaNote}${hostileTag}；仅当玩家 OOC 明确禁止时才跳过。`
+      );
+    } else if (encounter.kind === "homecoming") {
       blocks.push(
         "【回家 / 来访照面（请核对空间）】\n" +
-          `- ${encounter.npc} 当前位于「${encounter.location}」${deltaNote}。若主角本轮确实回家/进门且节奏合适，请自然衔接照面；否则忽略。`
+          `- ${encounter.npc} 当前位于「${encounter.location}」${deltaNote}${hostileTag}。若主角本轮确实回家/进门，请自然衔接照面。`
       );
     } else if (encounter.kind === "same_place") {
       blocks.push(
-        "【潜在同地碰面（请核对空间）】\n" +
-          `- ${encounter.npc} 当前位于「${encounter.location}」${deltaNote}。请核对主角此刻是否确实同处该地，若一致且非私密独处/激烈战斗中则自然擦肩碰面，否则忽略。`
+        "【同地自然碰面】\n" +
+          `- ${encounter.npc} 当前位于「${encounter.location}」${deltaNote}${hostileTag}。除非剧情处于反锁私密独处或空间明显不符，请自然安排二人同地碰面或擦肩交锋。`
+      );
+    } else if (encounter.kind === "same_area") {
+      blocks.push(
+        `【同区域自然擦肩（主角正处于「${chatState.playerLocation || encounter.matchedAnchor}」一带）】\n` +
+          `- ${encounter.npc} 此刻同样在「${encounter.location}」${deltaNote}${hostileTag}。请结合二人行动方向自然安排在街市/山道/大堂等开放地带擦肩撞见（若主角在反锁室内则跳过）。`
+      );
+    } else if (encounter.kind === "boss_dispatch") {
+      const dispatchActor = encounter.minionNpc
+        ? `派其手下「${encounter.minionNpc}」带人前去`
+        : `派「${encounter.bossNpc}」势力的眼线、杀手或势力杂兵前去`;
+      const spaceRule = encounter.doorLocked
+        ? "主角当前在反锁屋内，严禁穿墙瞬移！请演成门外/窗外出现可疑眼线踩点、被塞入警告信或门外埋伏围堵的压迫悬念。"
+        : "若处于公共区、野外或半途，可自然演成被盯梢、故意碰瓷挑衅、半路堵截或暗中试探；注意对方按势力风声寻迹而来，严禁透视主角隐藏秘密。";
+      blocks.push(
+        "【反派势力幕后发难（派手下 / 杂兵找麻烦 · Boss 稳坐幕后勿亲自逛街）】\n" +
+          `- ${encounter.reason}。本轮请勿让「${encounter.bossNpc}」亲自大街偶遇，而是由其${dispatchActor}试探或找主角麻烦。${spaceRule}`
+      );
+    } else if (encounter.kind === "hostile_stalk") {
+      const spaceRule = encounter.doorLocked
+        ? "主角当前房门已反锁，严禁穿墙瞬移！如确有刺杀/潜入意图只可演门窗外窥伺异响，否则演成远处人群冷冷一瞥或离去前留下的暗中威胁感。"
+        : "非降智送人头：若主角在安全区或人多处，请演成远处盯梢踩点、冷眼擦肩或试探底细；若在野外/暗巷或孤身落单且占优，可自然发难、堵路或截胡。";
+      blocks.push(
+        "【敌对角色盯梢 / 狭路试探】\n" +
+          `- ${encounter.npc}${encounter.location ? `（@${encounter.location}）` : ""}：${encounter.reason}${deltaNote}。${spaceRule}`
       );
     } else if (encounter.dramaticTag === "dramatic") {
+      const arrivalNote = encounter.travelArrived ? "（对方先前因相距较远已动身一路寻来，此刻刚巧赶到附近）" : "";
+      const temperNote =
+        encounter.temperament === "clingy"
+          ? "其性情粘人急切，忍耐到头后直接找上门来，自带醋意或直白粘人反应。"
+          : encounter.temperament === "restrained"
+            ? "其性情高冷傲娇/强自克制，绝不直白承认想念，只能编个蹩脚借口折返或在门缝/阴影里偷偷瞧一眼。"
+            : "";
       const lockGuide = encounter.doorLocked
-        ? "注意：房门已反锁，严禁穿墙瞬移！请按逻辑演成门把手突然被拧动、门外敲门/唤名或脚步声的悬念；若不合氛围请忽略。"
-        : "仅当合乎房间归属、人设与当下张力时，可自然演成深夜来访、忘拿东西折返或推门撞破修罗场；若违和请忽略。";
+        ? "注意：房门已反锁，严禁穿墙瞬移！请自然演成门把手突然被拧动、门外敲门/唤名或门口徘徊犹豫的脚步声悬念。"
+        : "可自然演成深夜来访、找借口折返敲门、偷偷来看主角在干什么，或推门撞破当下修罗场。";
       blocks.push(
-        "【潜在戏剧切入（夜访 / 撞破修罗场候选 · 仅限合逻辑时采用）】\n" +
-          `- ${encounter.npc}${encounter.location ? `（@${encounter.location}）` : ""}：${encounter.reason}${deltaNote ? `；近况看点：${deltaNote}` : ""}。${lockGuide}`
+        "【高亲密夜访 / 偷偷探看 / 修罗场切入】\n" +
+          `- ${encounter.npc}${encounter.location ? `（@${encounter.location}）` : ""}：${encounter.reason}${deltaNote}。${arrivalNote}${temperNote}${lockGuide}`
+      );
+    } else if (encounter.kind === "affection_seek") {
+      const arrivalNote = encounter.travelArrived ? "（对方先前因相距较远已动身一路寻来，此刻刚巧赶到附近）" : "";
+      const actGuide =
+        encounter.temperament === "clingy"
+          ? "该角色性情粘人直球，因惦记压不住直接主动找过来凑近主角，追问方才去哪了或黏在身旁确认你在做什么。"
+          : encounter.temperament === "restrained"
+            ? "该角色性情傲娇/高冷克制（或虽陷纠缠仍嘴硬），绝不承认是专门想你而来！请演成被主角发现他在拐角/远方暗中偷偷看着，或硬着头皮拿“顺路/公务/拿东西”当借口掩饰尴尬。"
+            : "该角色性情温和自然，找个顺理成章的小借口（送点东西、顺路经过来看看你忙完没）自然来到主角视野里看看你在干什么。";
+      blocks.push(
+        "【高亲密主动寻觅 / 偷偷探看】\n" +
+          `- ${encounter.npc}${encounter.location ? `（@${encounter.location}）` : ""}：${encounter.reason}${deltaNote}。${arrivalNote}${actGuide}`
       );
     } else if (encounter.dramaticTag === "crisis") {
       blocks.push(
-        "【潜在局势介入（增援 / 第三方搅局候选 · 请核对逻辑）】\n" +
-          `- ${encounter.npc}${encounter.location ? `（@${encounter.location}）` : ""}：${encounter.reason}${deltaNote ? `；近况看点：${deltaNote}` : ""}。请核对其动机与距离是否合乎当下战局/潜行发展，合适再切入，否则忽略。`
+        "【危局第三方介入（增援 / 搅局）】\n" +
+          `- ${encounter.npc}${encounter.location ? `（@${encounter.location}）` : ""}：${encounter.reason}${deltaNote}${hostileTag}。请结合战局/潜行发展自然让其增援、观望或趁乱切入。`
       );
     } else {
       blocks.push(
-        "【自然偶遇 / 来访候选（仅限合适契机，最多 1 位）】\n" +
-          `- ${encounter.npc}${encounter.location ? `（@${encounter.location}）` : ""}：${encounter.reason}${deltaNote ? `；重逢看点：${deltaNote}` : ""}。请先判断该角色与当前剧情发展、地点及氛围是否自然契合；若不合时宜或节奏紧凑请直接忽略，绝不强行入场。`
+        "【自然偶遇 / 顺路照面】\n" +
+          `- ${encounter.npc}${encounter.location ? `（@${encounter.location}）` : ""}：${encounter.reason}${deltaNote}${hostileTag}。除非与主角 OOC 明确指令冲突或当前处于封闭密室，否则请顺当下行为节奏自然安排其现身或顺路照面。`
       );
     }
   }

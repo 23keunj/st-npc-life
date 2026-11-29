@@ -1,6 +1,7 @@
 import {
   KEYS,
   MAX_FLOOR_SNAPSHOTS,
+  NPC_STANCES,
   WB_PRESETS,
   createBlankNpcCard,
   createDefaultSettings,
@@ -116,6 +117,8 @@ export function sanitizeNpcCard(name, raw = {}) {
       card[k] = (k === "藏起来的打算" || k === "伤势/体力") && EMPTY_CARD_SENTINEL_RE.test(cleaned) ? "" : cleaned;
     }
   }
+  const rawStance = String(src["对主角立场"] || src["对主角态度"] || src.stance || "").trim();
+  card["对主角立场"] = NPC_STANCES.includes(rawStance) ? rawStance : "";
   const extraAliases = [];
   if (src["曾用名"]) extraAliases.push(String(src["曾用名"]));
   if (Array.isArray(src.aliases)) extraAliases.push(...src.aliases);
@@ -153,6 +156,27 @@ export function sanitizeNpcCard(name, raw = {}) {
       "伤势/体力": String(snap["伤势/体力"] || "").trim(),
       未完成数: Math.max(0, Math.round(Number(snap["未完成数"]) || 0))
     };
+  }
+  if (src.bondScore != null && Number.isFinite(Number(src.bondScore)) && Number(src.bondScore) > 0) {
+    card.bondScore = Math.max(0, Math.min(100, Math.round(Number(src.bondScore))));
+  }
+  if (src.intimateTurns != null && Number.isFinite(Number(src.intimateTurns)) && Number(src.intimateTurns) > 0) {
+    card.intimateTurns = Math.max(0, Math.round(Number(src.intimateTurns)));
+  }
+  if (src.hostilityScore != null && Number.isFinite(Number(src.hostilityScore)) && Number(src.hostilityScore) > 0) {
+    card.hostilityScore = Math.max(0, Math.min(100, Math.round(Number(src.hostilityScore))));
+  }
+  if (src.bossPressure != null && Number.isFinite(Number(src.bossPressure)) && Number(src.bossPressure) > 0) {
+    card.bossPressure = Math.max(0, Math.min(100, Math.round(Number(src.bossPressure))));
+  }
+  if (src.bossLastDispatchFloor != null && Number.isSafeInteger(Number(src.bossLastDispatchFloor))) {
+    card.bossLastDispatchFloor = Number(src.bossLastDispatchFloor);
+  }
+  if (src.bossPeakFloor != null && Number.isSafeInteger(Number(src.bossPeakFloor))) {
+    card.bossPeakFloor = Number(src.bossPeakFloor);
+  }
+  if (src.seekingSinceFloor != null && Number.isSafeInteger(Number(src.seekingSinceFloor))) {
+    card.seekingSinceFloor = Number(src.seekingSinceFloor);
   }
   return card;
 }
@@ -265,6 +289,7 @@ export function normalizeChatState(raw) {
   return {
     ...base,
     storyTime: String(raw.storyTime || ""),
+    playerLocation: String(raw.playerLocation || "").trim(),
     lastProcessedFloor: Number.isFinite(Number(raw.lastProcessedFloor)) ? Number(raw.lastProcessedFloor) : -1,
     updateCount: Number(raw.updateCount) || 0,
     lastUpdateAt: Number(raw.lastUpdateAt) || 0,

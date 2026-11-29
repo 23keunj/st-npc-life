@@ -1284,3 +1284,34 @@
 .nl4-root[data-layout="mobile"] .nl4-slider-wrap {
   width: 165px;
 }
+
+.nl4-ix-badge {
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.nl4-ix-danger {
+  border-color: var(--nl4-danger);
+  background: var(--nl4-danger-soft);
+  color: var(--nl4-danger);
+}
+
+.nl4-ix-trade {
+  border-color: var(--nl4-accent);
+  background: var(--nl4-accent-soft);
+  color: var(--nl4-accent-text);
+}
+
+.nl4-ix-ally {
+  border-color: var(--nl4-success);
+  background: rgba(91, 191, 130, 0.14);
+  color: var(--nl4-success);
+}
+
+.nl4-ix-fallout {
+  margin-top: 4px;
+  padding-left: 8px;
+  border-left: 2px solid var(--nl4-line-strong);
+  font-size: 12px;
+  color: var(--nl4-muted);
+}

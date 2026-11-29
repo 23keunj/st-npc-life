@@ -235,18 +235,24 @@ async function callViaTavernRelayOnce(host, api, messages, maxTokens, timeoutMs 
     customApi.max_tokens = Math.round(Number(maxTokens));
   }
 
+  const genId = `nl4_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
   let timer = null;
   let raw;
   try {
     raw = await Promise.race([
       th.generateRaw({
+        generation_id: genId,
         ordered_prompts: orderedPrompts,
         custom_api: customApi,
         max_chat_history: 0,
-        should_stream: false
+        should_stream: false,
+        should_silence: true
       }),
       new Promise((_, reject) => {
         timer = setTimeout(() => {
+          try {
+            th.stopGenerationById?.(genId);
+          } catch {}
           const err = new Error(`请求超时（>${Math.round(timeoutMs / 1000)}s）`);
           err.name = "AbortError";
           reject(err);

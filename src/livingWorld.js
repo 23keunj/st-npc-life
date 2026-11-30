@@ -1,4 +1,4 @@
-import { KEYS, MAX_ARCS, MAX_INTERACTIONS, MAX_QUEUE, MAX_RELATIONS, MAX_RUMORS, MAX_TERMINAL_LEDGER, MAX_WORLD_TRENDS, NPC_STANCES } from "./constants.js";
+import { KEYS, MAX_ARCS, MAX_INTERACTIONS, MAX_QUEUE, MAX_RELATIONS, MAX_RUMORS, MAX_TERMINAL_LEDGER, MAX_WORLD_TRENDS, NPC_STANCES, NPC_TIERS } from "./constants.js";
 import { callSubApi, parseJsonRobust } from "./api.js";
 import { buildClockMainDirectives, isDeceased } from "./clocks.js";
 import {
@@ -1630,18 +1630,117 @@ function ensureArcMeta(chatState) {
 }
 
 /**
+ * Resolve effective NPC update tier ("core" | "normal" | "minor").
+ * High-bond & sitting Boss NPCs default to "core" automatically unless manually locked otherwise.
+ */
+export function resolveNpcTier(card) {
+  if (!card || typeof card !== "object") return "normal";
+  if (card.tierLocked && NPC_TIERS.includes(card.tier)) return card.tier;
+  if (card.tier === "core" || card.tier === "minor") return card.tier;
+  if (isHighBondNpc(card) || isBossAntagonist(card)) return "core";
+  return "normal";
+}
+
+/**
+ * Select which tracked NPCs to refine in the current update turn:
+ * Priority: inScene > active arcNpcs > core > due normal (oldest first) > due minor (oldest first),
+ * capped by cost.maxNpcsPerUpdate (0 = unlimited). Or coreOnly=true to refine only ⭐ core NPCs.
+ */
+export function selectNpcsForUpdateTurn(
+  chatState,
+  settings,
+  { inSceneNames = [], arcNpcs = [], currentFloor = 0, coreOnly = false } = {}
+) {
+  const npcs = chatState?.npcs || {};
+  const trackedNames = Object.keys(npcs).filter(
+    (n) => npcs[n]?.tracked !== false && !isDeceased(chatState, n)
+  );
+  const trackedSet = new Set(trackedNames);
+  const safeFloor = Number.isFinite(Number(currentFloor)) ? Number(currentFloor) : 0;
+  const lastUpd = (name) =>
+    Number.isSafeInteger(Number(npcs[name]?.lastUpdatedFloor)) ? Number(npcs[name].lastUpdatedFloor) : -1;
+
+  if (coreOnly) {
+    const inSceneSet = new Set(inSceneNames || []);
+    const selectedNames = trackedNames
+      .filter((n) => resolveNpcTier(npcs[n]) === "core")
+      .sort((a, b) => (inSceneSet.has(b) ? 1 : 0) - (inSceneSet.has(a) ? 1 : 0) || lastUpd(a) - lastUpd(b));
+    const selectedSet = new Set(selectedNames);
+    const deferredNames = trackedNames.filter((n) => !selectedSet.has(n));
+    return { selectedNames, deferredNames, coreOnly: true, noCoreFound: selectedNames.length === 0 };
+  }
+
+  const rawCap = Number(settings?.cost?.maxNpcsPerUpdate);
+  const cap = Number.isFinite(rawCap) ? Math.max(0, Math.round(rawCap)) : 6;
+  const selectedNames = [];
+  const selectedSet = new Set();
+  const addName = (n) => {
+    if (!n || !trackedSet.has(n) || selectedSet.has(n)) return;
+    selectedSet.add(n);
+    selectedNames.push(n);
+  };
+
+  // 1 & 2: Unconditional priority for in-scene & active spotlight arc NPCs
+  for (const n of inSceneNames || []) addName(n);
+  for (const n of arcNpcs || []) addName(n);
+
+  const effectiveLimit = cap > 0 ? cap : Infinity;
+
+  // 3: Core NPCs (always due, oldest updated first)
+  const coreBucket = trackedNames
+    .filter((n) => !selectedSet.has(n) && resolveNpcTier(npcs[n]) === "core")
+    .sort((a, b) => lastUpd(a) - lastUpd(b));
+  for (const n of coreBucket) {
+    if (selectedNames.length >= effectiveLimit) break;
+    addName(n);
+  }
+
+  // 4: Due normal NPCs (cadence 0 when <= 4 tracked NPCs; else every 4 floors)
+  const normalCadence = trackedNames.length <= 4 ? 0 : 4;
+  const normalBucket = trackedNames
+    .filter((n) => {
+      if (selectedSet.has(n) || resolveNpcTier(npcs[n]) !== "normal") return false;
+      const lu = lastUpd(n);
+      return normalCadence === 0 || lu < 0 || safeFloor - lu >= normalCadence;
+    })
+    .sort((a, b) => lastUpd(a) - lastUpd(b));
+  for (const n of normalBucket) {
+    if (selectedNames.length >= effectiveLimit) break;
+    addName(n);
+  }
+
+  // 5: Due minor NPCs (every 10 floors off-stage)
+  const minorBucket = trackedNames
+    .filter((n) => {
+      if (selectedSet.has(n) || resolveNpcTier(npcs[n]) !== "minor") return false;
+      const lu = lastUpd(n);
+      return lu < 0 || safeFloor - lu >= 10;
+    })
+    .sort((a, b) => lastUpd(a) - lastUpd(b));
+  for (const n of minorBucket) {
+    if (selectedNames.length >= effectiveLimit) break;
+    addName(n);
+  }
+
+  const deferredNames = trackedNames.filter((n) => !selectedSet.has(n));
+  return { selectedNames, deferredNames, coreOnly: false, noCoreFound: false };
+}
+
+/**
  * Track per-NPC recent activities & semantic stagnation counters (mutates state ONLY in runUpdateTurn).
  */
 export function recordNpcActivityProgress(
   chatState,
-  { inSceneNames = [], floorId = 0, storyTime = "", narrativeText = "" } = {}
+  { inSceneNames = [], floorId = 0, storyTime = "", narrativeText = "", updatedNames = null } = {}
 ) {
   const am = ensureArcMeta(chatState);
   const inSceneSet = new Set(inSceneNames || []);
+  const updatedSet = Array.isArray(updatedNames) ? new Set(updatedNames) : null;
   const curTime = String(storyTime || chatState.storyTime || "").trim();
 
   for (const [name, card] of Object.entries(chatState.npcs || {})) {
     if (!card || card.tracked === false || isDeceased(chatState, name)) continue;
+    if (updatedSet && !updatedSet.has(name) && !inSceneSet.has(name)) continue;
     const prev = am.npcActivityTrack[name] || {
       lastLoc: "",
       staleCount: 0,
@@ -1800,12 +1899,13 @@ function resolvePartnerCandidate(chatState, targetName, excludedSet) {
 export function planDirectorDirectives(
   chatState,
   settings,
-  { inSceneNames = [], currentFloor = 0, prevStoryTime = "", storyTime = "", narrativeText = "" } = {}
+  { inSceneNames = [], currentFloor = 0, prevStoryTime = "", storyTime = "", narrativeText = "", restrictToNames = null } = {}
 ) {
   const npcs = chatState?.npcs || {};
   const world = chatState?.world || {};
   const am = world.arcMeta || {};
   const inSceneSet = new Set(inSceneNames || []);
+  const restrictSet = Array.isArray(restrictToNames) ? new Set(restrictToNames) : null;
   const safeFloor = Number.isSafeInteger(Number(currentFloor)) ? Number(currentFloor) : 0;
   const effectivePrevTime = prevStoryTime || chatState?.storyTime || "";
   const effectiveTime = storyTime || effectivePrevTime;
@@ -1846,6 +1946,7 @@ export function planDirectorDirectives(
   // A. Track & pace active arcs
   if (maxSlots > 0) {
     for (const arc of activeArcs.slice(0, maxSlots)) {
+      if (restrictSet && !restrictSet.has(arc.npc)) continue;
       handledArcNpcs.add(arc.npc);
       if (arc.partner && npcs[arc.partner]) handledArcNpcs.add(arc.partner);
       const card = npcs[arc.npc];
@@ -1893,7 +1994,8 @@ export function planDirectorDirectives(
         isDeceased(chatState, name) ||
         inSceneSet.has(name) ||
         handledArcNpcs.has(name) ||
-        seekingPrioritySet.has(name)
+        seekingPrioritySet.has(name) ||
+        (restrictSet && !restrictSet.has(name))
       ) {
         continue;
       }
@@ -2010,7 +2112,7 @@ export function planDirectorDirectives(
   for (const [name, card] of Object.entries(npcs)) {
     if (!card || card.tracked === false || isDeceased(chatState, name) || inSceneSet.has(name)) continue;
     offstagePool.push({ name, card });
-    if (handledArcNpcs.has(name) || seekingPrioritySet.has(name) || stagnationCount >= 4) continue;
+    if (handledArcNpcs.has(name) || seekingPrioritySet.has(name) || (restrictSet && !restrictSet.has(name)) || stagnationCount >= 4) continue;
 
     const track = am.npcActivityTrack?.[name];
     const staleCount = Number(track?.staleCount) || 0;

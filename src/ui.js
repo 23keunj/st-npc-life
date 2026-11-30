@@ -1,6 +1,7 @@
 import {
   CLOCK_OUTCOMES,
   NPC_STANCES,
+  NPC_TIERS,
   PLUGIN_NAME,
   VERSION,
   WB_FIELD_DEFS,
@@ -19,6 +20,7 @@ import {
   diagnoseEncounterStatus,
   resolveEffectiveInScene,
   resolveNpcStance,
+  resolveNpcTier,
   upsertWorldTrend
 } from "./livingWorld.js";
 import { syncWorldbook } from "./worldbook.js";
@@ -552,6 +554,9 @@ export function mountUi(host, engine) {
           <button type="button" class="nl4-btn nl4-btn-primary ${isMob ? "nl4-btn-sm" : ""}" data-act="run-now" ${busyText ? "disabled" : ""}>
             ${busyText ? esc(busyText) : isMob ? "更新" : "立即更新"}
           </button>
+          <button type="button" class="nl4-btn nl4-btn-sm" data-act="run-core" title="只更新标为 ⭐ 核心的角色" ${busyText ? "disabled" : ""}>
+            ${isMob ? "仅核心" : "⭐ 仅更核心"}
+          </button>
           <button type="button" class="nl4-btn nl4-btn-sm" data-act="toggle-theme" title="切换墨砚/宣纸主题">${isMob ? (theme === "dark" ? "☀" : "🌙") : theme === "dark" ? "☀ 宣纸" : "🌙 墨砚"}</button>
           <button type="button" class="nl4-btn nl4-btn-sm nl4-desktop-only" data-act="center-win" title="窗口居中复位">复位</button>
           <button type="button" class="nl4-btn nl4-btn-sm" data-act="close" aria-label="关闭">✕</button>
@@ -673,6 +678,29 @@ export function mountUi(host, engine) {
     }, 4500);
   };
 
+  const TIER_RANK = { core: 0, normal: 1, minor: 2 };
+  const TIER_DEFS = [
+    { key: "core", label: "⭐ 核心" },
+    { key: "normal", label: "🔹 常驻" },
+    { key: "minor", label: "▫️ 边缘" }
+  ];
+  const sortLivingRoster = (names, chatState, inSceneSet) =>
+    [...names].sort((a, b) => {
+      const aScene = inSceneSet.has(a) ? 0 : 1;
+      const bScene = inSceneSet.has(b) ? 0 : 1;
+      if (aScene !== bScene) return aScene - bScene;
+      const aRank = TIER_RANK[resolveNpcTier(chatState.npcs?.[a])] ?? 1;
+      const bRank = TIER_RANK[resolveNpcTier(chatState.npcs?.[b])] ?? 1;
+      return aRank - bRank;
+    });
+  const renderTierBadge = (card, isDeadRow) => {
+    if (isDeadRow) return "";
+    const tier = resolveNpcTier(card);
+    if (tier === "core") return '<span class="nl4-badge nl4-ix-trade">⭐</span>';
+    if (tier === "minor") return '<span class="nl4-badge">边缘</span>';
+    return "";
+  };
+
   // Tab 1: Master/Detail Characters + Dedicated Deceased Memorial Archive
   const renderNpcsTab = (settings, chatState) => {
     const latestAssist = host.chat.getRecentAssistantMessages(1)[0];
@@ -683,7 +711,11 @@ export function mountUi(host, engine) {
     );
     const godView = settings.livingWorld?.godView === true;
     const allNames = Object.keys(chatState.npcs || {});
-    const livingNames = allNames.filter((n) => !isDeceased(chatState, n));
+    const livingNames = sortLivingRoster(
+      allNames.filter((n) => !isDeceased(chatState, n)),
+      chatState,
+      inScene
+    );
     const deadNames = allNames.filter((n) => isDeceased(chatState, n));
 
     if (!selectedNpc || !chatState.npcs[selectedNpc]) {
@@ -703,6 +735,7 @@ export function mountUi(host, engine) {
             <span class="nl4-roster-name">${esc(name)}</span>
             <span>
               ${inScene.has(name) && !isDeadRow ? '<span class="nl4-badge nl4-badge-scene">在场</span>' : ""}
+              ${renderTierBadge(card, isDeadRow)}
               ${isDeadRow && !hideSpoiler ? '<span class="nl4-badge nl4-badge-dead">已故</span>' : ""}
               ${card.tracked === false ? '<span class="nl4-badge">暂停</span>' : ""}
             </span>
@@ -771,6 +804,11 @@ export function mountUi(host, engine) {
                 <select class="nl4-input" data-edit="对主角立场">
                   <option value="">自动识别（当前：${esc(resolveNpcStance(card))}）</option>
                   ${NPC_STANCES.map((st) => `<option value="${esc(st)}" ${card["对主角立场"] === st ? "selected" : ""}>${esc(st)}</option>`).join("")}
+                </select>
+              </label>
+              <label>重要度
+                <select class="nl4-input" data-edit="tier">
+                  ${TIER_DEFS.map((t) => `<option value="${esc(t.key)}" ${resolveNpcTier(card) === t.key ? "selected" : ""}>${esc(t.label)}</option>`).join("")}
                 </select>
               </label>
               <label>位置<input class="nl4-input" data-edit="位置" value="${esc(card["位置"])}"></label>
@@ -846,6 +884,13 @@ export function mountUi(host, engine) {
                           ? "nl4-st-hostile"
                           : "nl4-st-neutral";
                 return `<button type="button" class="nl4-stance-pill ${cls} ${curStance === st ? "active" : ""}" data-act="set-stance" data-npc="${esc(name)}" data-stance="${esc(st)}">${esc(st)}</button>`;
+              }).join("")}
+            </div>
+            <div class="nl4-stance-bar" title="核心角色每轮必更且可用顶栏「⭐ 仅更核心」精修；常驻与边缘按轮换间隔节省 Token 防偷懒">
+              <span class="nl4-muted">重要度：</span>
+              ${TIER_DEFS.map((t) => {
+                const curTier = resolveNpcTier(card);
+                return `<button type="button" class="nl4-stance-pill ${curTier === t.key ? "active" : ""}" data-act="set-tier" data-npc="${esc(name)}" data-tier="${esc(t.key)}">${esc(t.label)}</button>`;
               }).join("")}
             </div>
 
@@ -1504,6 +1549,7 @@ export function mountUi(host, engine) {
             ${renderToggleRow({ title: "智能省 Token 瘦身", desc: "世界书相关度上限 + 人设一次性注入 + 紧凑 JSON + 缓存前缀（保留完整正文与状态卡）", attrs: 'data-cost="tokenSlimMode"', checked: cost.tokenSlimMode !== false })}
             ${renderToggleRow({ title: "跳过无变化空转轮（可选省钱）", desc: "无在场 NPC 且剧情时间未推进时省 1 次请求；默认关以保持幕后每轮活跃", attrs: 'data-cost="skipIdleTurns"', checked: cost.skipIdleTurns === true })}
             ${renderControlRow({ title: "每轮副 API 请求硬上限", desc: "设为 0 即纯本地零消耗模式，彻底防止意外刷爆额度", controlHtml: `<input class="nl4-input nl4-num" type="number" min="0" max="10" data-cost="maxSubApiCallsPerTurn" value="${esc(cost.maxSubApiCallsPerTurn)}">` })}
+            ${renderControlRow({ title: "单轮最多更新 NPC 数（0 = 不限）", desc: "优先更新在场、支线与 ⭐ 核心角色，其余常驻/边缘角色按间隔轮换，防止一次更新太多角色导致模型偷懒", controlHtml: `<input class="nl4-input nl4-num" type="number" min="0" max="20" data-cost="maxNpcsPerUpdate" value="${esc(cost.maxNpcsPerUpdate ?? 6)}">` })}
             ${renderControlRow({ title: "世界书读取字数上限", desc: "控制单次喂给副 API 的世界书总量（1,000 ~ 30,000 字）", controlHtml: `<input class="nl4-input nl4-num" type="number" min="1000" max="30000" step="500" data-cost="worldbookCharCap" value="${esc(cost.worldbookCharCap)}">` })}
             ${renderControlRow({ title: "单条正文字数上限（0 = 不截断）", desc: "默认 0 完整保留全部正文与状态栏，仅清思维链噪音", controlHtml: `<input class="nl4-input nl4-num" type="number" min="0" max="20000" step="500" data-cost="replyCharCap" value="${esc(cost.replyCharCap)}">` })}
             ${renderControlRow({ title: "读取最近回复条数", desc: "每次后台更新附带最近几楼 AI 回复作为上下文（1~6 条）", controlHtml: `<input class="nl4-input nl4-num" type="number" min="1" max="6" data-setting-num="recentReplyCount" value="${esc(settings.recentReplyCount)}">` })}
@@ -1649,17 +1695,19 @@ export function mountUi(host, engine) {
       return;
     }
 
-    if (act === "run-now") {
+    if (act === "run-now" || act === "run-core") {
+      const coreOnly = act === "run-core";
       flushApiInputs();
-      busyText = "更新中…";
+      busyText = coreOnly ? "核心更新…" : "更新中…";
       render();
       try {
-        const res = await engine.runUpdateTurn({ force: true, bypassBudget: true });
+        const res = await engine.runUpdateTurn({ force: true, bypassBudget: true, coreOnly });
         if (res.ok) {
+          const prefix = coreOnly ? "⭐ 核心更新完成" : "更新完成";
           if (res.truncated) {
-            notify("warn", `更新完成（变动 ${res.changedNpcs.length} 人），但输出被 maxTokens 截断，请在「接口」调大最大输出 Token`);
+            notify("warn", `${prefix}（变动 ${res.changedNpcs.length} 人），但输出被 maxTokens 截断，请在「接口」调大最大输出 Token`);
           } else {
-            notify("success", `更新完成（变动 ${res.changedNpcs.length} 人，约 ${res.tokens} Token）`);
+            notify("success", `${prefix}（变动 ${res.changedNpcs.length} 人，约 ${res.tokens} Token）`);
           }
         } else notify("warn", res.error || res.reason || "本次未更新");
       } finally {
@@ -1698,12 +1746,17 @@ export function mountUi(host, engine) {
       const oldName = actBtn.dataset.npc;
       const box = panel.querySelector(".nl4-card-editing");
       if (!box) return;
+      const prevCard = engine.getChatState().npcs?.[oldName];
+      const prevTier = resolveNpcTier(prevCard);
       const fields = {};
       let newName = oldName;
       for (const el of box.querySelectorAll("[data-edit]")) {
         const k = el.dataset.edit;
         if (k === "newName") newName = el.value.trim() || oldName;
         else fields[k] = el.value;
+      }
+      if (fields.tier && fields.tier !== prevTier) {
+        fields.tierLocked = true;
       }
       await engine.updateNpc(oldName, fields);
       if (newName !== oldName) await engine.renameNpc(oldName, newName);
@@ -1720,6 +1773,14 @@ export function mountUi(host, engine) {
       const nextStance = actBtn.dataset.stance || "";
       await engine.setNpcStance(targetNpc, nextStance);
       notify("info", `已将「${targetNpc}」对主角立场设为：${nextStance}`);
+      return;
+    }
+    if (act === "set-tier") {
+      const targetNpc = actBtn.dataset.npc || "";
+      const nextTier = actBtn.dataset.tier || "";
+      const label = nextTier === "core" ? "⭐ 核心" : nextTier === "minor" ? "▫️ 边缘" : "🔹 常驻";
+      await engine.setNpcTier(targetNpc, nextTier);
+      notify("info", `已将「${targetNpc}」重要度设为：${label}`);
       return;
     }
     if (act === "revive-npc") {
@@ -2105,14 +2166,18 @@ export function mountUi(host, engine) {
           const c = chatState.npcs[name];
           return `${name} ${(c?.aliases || []).join(" ")} ${c?.["位置"] || ""} ${c?.["身份锚点"] || ""}`.toLowerCase().includes(q);
         };
-        const living = allNames.filter((n) => !isDeceased(chatState, n) && match(n));
+        const living = sortLivingRoster(
+          allNames.filter((n) => !isDeceased(chatState, n) && match(n)),
+          chatState,
+          inScene
+        );
         const dead = allNames.filter((n) => isDeceased(chatState, n) && match(n));
         const rowHtml = (name, isDeadRow) => {
           const card = chatState.npcs[name];
           const deadInfo = chatState.world?.deceased?.[name];
           const hideSpoiler = isDeadRow && deadInfo && !deadInfo.revealed && !godView;
           const subText = hideSpoiler ? "暂无最新动向（沉浸防剧透中）" : `${card["位置"] || "未知"} · ${card["当前在做"] || "—"}`;
-          return `<button type="button" class="nl4-roster-item ${selectedNpc === name ? "active" : ""} ${isDeadRow && !hideSpoiler ? "dead" : ""}" data-select-npc="${esc(name)}"><div class="nl4-roster-top"><span class="nl4-roster-name">${esc(name)}</span><span>${inScene.has(name) && !isDeadRow ? '<span class="nl4-badge nl4-badge-scene">在场</span>' : ""}${isDeadRow && !hideSpoiler ? '<span class="nl4-badge nl4-badge-dead">已故</span>' : ""}${card.tracked === false ? '<span class="nl4-badge">暂停</span>' : ""}</span></div><div class="nl4-roster-sub">${esc(subText)}</div></button>`;
+          return `<button type="button" class="nl4-roster-item ${selectedNpc === name ? "active" : ""} ${isDeadRow && !hideSpoiler ? "dead" : ""}" data-select-npc="${esc(name)}"><div class="nl4-roster-top"><span class="nl4-roster-name">${esc(name)}</span><span>${inScene.has(name) && !isDeadRow ? '<span class="nl4-badge nl4-badge-scene">在场</span>' : ""}${renderTierBadge(card, isDeadRow)}${isDeadRow && !hideSpoiler ? '<span class="nl4-badge nl4-badge-dead">已故</span>' : ""}${card.tracked === false ? '<span class="nl4-badge">暂停</span>' : ""}</span></div><div class="nl4-roster-sub">${esc(subText)}</div></button>`;
         };
         box.innerHTML =
           (living.length ? living.map((n) => rowHtml(n, false)).join("") : `<div class="nl4-muted" style="padding:8px 4px">${q ? "无匹配角色" : "暂无在世角色"}</div>`) +
@@ -2262,6 +2327,7 @@ export function mountUi(host, engine) {
       const fn = (s) => {
         if (el.type === "checkbox") s.cost[k] = el.checked;
         else if (k === "maxSubApiCallsPerTurn") s.cost[k] = Math.max(0, Math.min(10, Math.round(Number(el.value) || 0)));
+        else if (k === "maxNpcsPerUpdate") s.cost[k] = Math.max(0, Math.min(20, Math.round(Number(el.value) || 0)));
         else if (k === "worldbookCharCap") s.cost[k] = Math.max(1000, Math.min(30000, Math.round(Number(el.value) || 6000)));
         else if (k === "replyCharCap") {
           const v = Number(el.value);

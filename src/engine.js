@@ -1,4 +1,4 @@
-import { GENERIC_TITLES, KEYS, NPC_STANCES, createBlankNpcCard } from "./constants.js";
+import { GENERIC_TITLES, KEYS, NPC_STANCES, NPC_TIERS, createBlankNpcCard } from "./constants.js";
 import { callSubApi, createTurnBudget, parseJsonRobust, recordDiagnostic } from "./api.js";
 import {
   advanceFateClocks,
@@ -21,7 +21,9 @@ import {
   recordKnows,
   recordNpcActivityProgress,
   refreshEncounterQueue,
+  resolveNpcTier,
   runIsolatedNpcUpdates,
+  selectNpcsForUpdateTurn,
   syncInitialRelationsFromCards,
   updatePresenceAndSnapshots,
   upsertNpcInteraction,
@@ -166,6 +168,8 @@ export function buildUpdateMessages({
   scenarioText = "",
   currentCards,
   inSceneNames,
+  deferredNames = [],
+  coreOnly = false,
   currentFloor = 0,
   directorBlock = "",
   skipHighBondNpcs = [],
@@ -248,15 +252,20 @@ export function buildUpdateMessages({
   );
   const cardsJson = slim ? JSON.stringify(currentCards) : JSON.stringify(currentCards, null, 2);
 
-  const autoTrackHint = settings.autoTrack
-    ? "自动建档：已开启（可为最新正文中实际出场且有明确姓名的新重要 NPC 建档）。"
-    : "【仅更新已追踪 NPC】：自动建档已关闭，严禁为名单外的新角色建档，只返回已追踪名单中的角色。";
+  const autoTrackHint = coreOnly
+    ? "【仅精修核心角色模式】：本轮只更新下方核心角色的状态卡，严禁为名单外的新角色或轮休角色建档/输出。"
+    : settings.autoTrack
+      ? "自动建档：已开启（可为最新正文中实际出场且有明确姓名的新重要 NPC 建档）。"
+      : "【仅更新已追踪 NPC】：自动建档已关闭，严禁为名单外的新角色建档，只返回已追踪名单中的角色。";
 
   const userBody = stripEjsTemplates(
     [
       `【最近正文回复（共 ${replyCount} 条，最后一条为最新剧情）】\n${repliesText}`,
       chatState.storyTime ? `【上次记录剧情时间】${chatState.storyTime}` : "",
       `【已追踪 NPC 名单】${trackedNames.length ? trackedNames.join("、") : "(暂无)"}`,
+      deferredNames.length
+        ? `【本轮轮休的已建档角色（勿更新、勿当作新角色重建档）】${deferredNames.join("、")}`
+        : "",
       `【本轮疑似在场 NPC】${inSceneNames.length ? inSceneNames.join("、") : "(无)"}`,
       autoTrackHint,
       directorBlock,
@@ -954,6 +963,16 @@ export function createNpcLifeEngine(host) {
     return await persistState(null, true);
   };
 
+  const setNpcTier = async (name, tier) => {
+    const cleanName = String(name || "").trim();
+    const cleanTier = String(tier || "").trim();
+    const card = chatState.npcs[cleanName];
+    if (!card || !NPC_TIERS.includes(cleanTier)) return chatState;
+    card.tier = cleanTier;
+    card.tierLocked = true;
+    return await persistState(null, true);
+  };
+
   const reviveNpc = async (name) => {
     if (!reviveDeceasedNpc(chatState, name)) return chatState;
     return await persistState(null, true);
@@ -1014,7 +1033,7 @@ export function createNpcLifeEngine(host) {
   };
 
   // --- Main Turn Update (called on MESSAGE_RECEIVED or manual button) ---
-  const runUpdateTurn = async ({ force = false, bypassBudget = false } = {}) => {
+  const runUpdateTurn = async ({ force = false, bypassBudget = false, coreOnly = false } = {}) => {
     if (runningUpdate) {
       if (force && !runningUpdateForce) {
         const prevRes = await runningUpdate.catch(() => null);
@@ -1094,6 +1113,26 @@ export function createNpcLifeEngine(host) {
           return { ok: false, skipped: true, reason: "空转跳过" };
         }
 
+        const activeArcNpcs = [];
+        for (const arc of chatState.world?.arcs || []) {
+          if (arc && arc.status === "active") {
+            if (arc.npc) activeArcNpcs.push(arc.npc);
+            if (arc.partner) activeArcNpcs.push(arc.partner);
+          }
+        }
+        const selection = selectNpcsForUpdateTurn(chatState, settings, {
+          inSceneNames,
+          arcNpcs: coreOnly ? [] : activeArcNpcs,
+          currentFloor: floorId,
+          coreOnly
+        });
+        if (selection.noCoreFound) {
+          const msg = "当前没有标为 ⭐ 核心的角色，请先在「人物」页把重要角色标为 ⭐ 核心";
+          recordDiagnostic({ kind: "update", status: "skipped", detail: msg });
+          emitChange();
+          return { ok: false, skipped: true, reason: msg };
+        }
+
         const prevStoryTime = chatState.storyTime || "";
         // Advance fate clocks locally (0 API calls)
         advanceFateClocks(chatState, latestClean, settings);
@@ -1105,7 +1144,7 @@ export function createNpcLifeEngine(host) {
           settings,
           [latestUserText, repliesText].filter(Boolean).join("\n\n"),
           inSceneNames,
-          trackedNames
+          selection.selectedNames
         );
 
         // Optional incremental worldbook fate-clock scan (default OFF)
@@ -1119,10 +1158,11 @@ export function createNpcLifeEngine(host) {
           currentFloor: floorId,
           prevStoryTime,
           storyTime: latestDate || prevStoryTime,
-          narrativeText: narrativeLatest
+          narrativeText: narrativeLatest,
+          restrictToNames: coreOnly ? selection.selectedNames : null
         });
 
-        // Prepare full NPC cards for prompt + one-time / spotlight persona ref attachment (worldbook + charCard fallback)
+        // Prepare selected NPC cards for prompt + one-time / spotlight persona ref attachment (worldbook + charCard fallback)
         const charCardInfo = host.chat.getCharacterCardInfo?.() || null;
         const scenarioRaw = charCardInfo?.scenario
           ? extractNarrativeForPresence(stripEjsTemplates(charCardInfo.scenario)).trim()
@@ -1134,7 +1174,7 @@ export function createNpcLifeEngine(host) {
         const chatId = host.chat.currentChatId();
         let includedWb = wbRes.text;
 
-        for (const name of trackedNames) {
+        for (const name of selection.selectedNames) {
           const cardCopy = structuredClone(chatState.npcs[name]);
           delete cardCopy.lastSeenFloor;
           delete cardCopy.lastSeenTime;
@@ -1146,6 +1186,9 @@ export function createNpcLifeEngine(host) {
           delete cardCopy.bossLastDispatchFloor;
           delete cardCopy.bossPeakFloor;
           delete cardCopy.seekingSinceFloor;
+          delete cardCopy.tier;
+          delete cardCopy.tierLocked;
+          delete cardCopy.lastUpdatedFloor;
 
           const isSpotlight = director.spotlightPersonaNpcs.includes(name);
           const cap = isSpotlight ? 360 : 480;
@@ -1184,6 +1227,8 @@ export function createNpcLifeEngine(host) {
           scenarioText,
           currentCards: promptCards,
           inSceneNames,
+          deferredNames: selection.deferredNames,
+          coreOnly,
           currentFloor: floorId,
           directorBlock: director.promptBlock,
           skipHighBondNpcs: director.arcNpcs || [],
@@ -1193,6 +1238,7 @@ export function createNpcLifeEngine(host) {
         // Call sub-API (max 2 attempts only when JSON parse fails; never retry hard API errors)
         let parsed = null;
         let lastRes = null;
+        let lastParseError = "";
         for (let attempt = 1; attempt <= 2; attempt++) {
           lastRes = await callSubApi(host, settings, messages, {
             kind: attempt === 1 ? "update" : "update-retry",
@@ -1213,12 +1259,14 @@ export function createNpcLifeEngine(host) {
             break;
           }
           if (attempt === 2) {
+            const rawPreview = String(lastRes.text || "").replace(/\s+/g, " ").trim().slice(0, 120);
+            lastParseError = `${tryParse.error || "JSON 解析失败"}${rawPreview ? `｜返回预览：${rawPreview}` : ""}`;
             recordDiagnostic({
               kind: "update",
               status: "error",
               tokens: lastRes.tokens,
               model: settings.api.model,
-              detail: tryParse.error || "JSON 解析失败"
+              detail: lastParseError
             });
           }
         }
@@ -1228,13 +1276,19 @@ export function createNpcLifeEngine(host) {
           return {
             ok: false,
             skipped: Boolean(lastRes?.skipped),
-            error: lastRes?.error || lastRes?.reason || "JSON 解析失败"
+            error: lastRes?.error || lastRes?.reason || lastParseError || "JSON 解析失败"
           };
         }
 
-        const merged = mergeUpdateResponse(chatState, parsed, settings, playerInfo.name, inSceneNames, floorId);
+        const effectiveMergeSettings = coreOnly ? { ...settings, autoTrack: false } : settings;
+        const merged = mergeUpdateResponse(chatState, parsed, effectiveMergeSettings, playerInfo.name, inSceneNames, floorId);
         chatState.updateCount = (chatState.updateCount || 0) + 1;
         chatState.lastUpdateAt = Date.now();
+
+        const updatedThisTurn = Array.from(new Set([...selection.selectedNames, ...(merged.addedNpcs || [])]));
+        for (const uName of updatedThisTurn) {
+          if (chatState.npcs[uName]) chatState.npcs[uName].lastUpdatedFloor = floorId;
+        }
 
         const effectiveInScene = merged.hasReportedInScene
           ? merged.reportedInScene
@@ -1258,7 +1312,8 @@ export function createNpcLifeEngine(host) {
           inSceneNames: effectiveInScene,
           floorId,
           storyTime: chatState.storyTime,
-          narrativeText: narrativeLatest
+          narrativeText: narrativeLatest,
+          updatedNames: updatedThisTurn
         });
 
         // Local living-world tick (0 extra API calls)
@@ -1379,6 +1434,7 @@ export function createNpcLifeEngine(host) {
     deleteNpc,
     toggleNpcTracked,
     setNpcStance,
+    setNpcTier,
     reviveNpc,
     clearCurrentChat,
     importChatState,

@@ -1,4 +1,4 @@
-export const VERSION = "4.3.0";
+export const VERSION = "4.3.1";
 export const PLUGIN_NAME = "NPC Life · 活世界";
 
 // Brand-new independent storage keys (zero collision with legacy Bifa)
@@ -46,6 +46,7 @@ export const WB_PRESETS = {
 };
 
 export const NPC_STANCES = ["亲密", "友善", "中立", "戒备", "敌对"];
+export const NPC_TIERS = ["core", "normal", "minor"];
 
 export const CLOCK_OUTCOMES = {
   dead: { label: "死亡", icon: "💀", fatal: true },
@@ -130,6 +131,7 @@ export function createDefaultSettings() {
     // Cost control & token slimming
     cost: {
       maxSubApiCallsPerTurn: 3,
+      maxNpcsPerUpdate: 6, // Max NPCs refined per update request (0 = unlimited)
       tokenSlimMode: true,
       worldbookCharCap: 6000,
       replyCharCap: 0, // 0 = do not truncate prose (default)
@@ -186,6 +188,8 @@ export function createBlankNpcCard(overrides = {}) {
     对主角立场: "",
     aliases: [],
     tracked: true,
+    tier: "normal",
+    tierLocked: false,
     位置: "",
     当前在做: "",
     当前状态: "",

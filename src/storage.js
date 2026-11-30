@@ -4,6 +4,7 @@ import {
   MAX_FLOOR_SNAPSHOTS,
   MAX_RELATIONS,
   NPC_STANCES,
+  NPC_TIERS,
   WB_PRESETS,
   createBlankNpcCard,
   createDefaultSettings,
@@ -98,7 +99,13 @@ function mergeSettings(raw) {
       encounterFrequency: validFreq,
       worldFriction: validFriction
     },
-    cost: { ...base.cost, ...(raw.cost || {}) },
+    cost: {
+      ...base.cost,
+      ...(raw.cost || {}),
+      maxNpcsPerUpdate: Number.isFinite(Number(raw.cost?.maxNpcsPerUpdate))
+        ? Math.max(0, Math.min(20, Math.round(Number(raw.cost.maxNpcsPerUpdate))))
+        : base.cost.maxNpcsPerUpdate
+    },
     customSegments: Array.isArray(raw.customSegments) ? raw.customSegments : []
   };
 }
@@ -130,6 +137,12 @@ export function sanitizeNpcCard(name, raw = {}) {
   if (Array.isArray(src["别名"])) extraAliases.push(...src["别名"]);
   card.aliases = normalizeAliases(extraAliases, name);
   card.tracked = src.tracked !== false;
+  const rawTier = String(src.tier || "").trim();
+  card.tier = NPC_TIERS.includes(rawTier) ? rawTier : "normal";
+  card.tierLocked = Boolean(src.tierLocked);
+  if (src.lastUpdatedFloor != null && Number.isSafeInteger(Number(src.lastUpdatedFloor))) {
+    card.lastUpdatedFloor = Number(src.lastUpdatedFloor);
+  }
 
   if (Array.isArray(src["未完成事项"])) {
     card["未完成事项"] = src["未完成事项"]

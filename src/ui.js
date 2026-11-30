@@ -1099,12 +1099,66 @@ export function mountUi(host, engine) {
         </div>
 
         <div class="nl4-box">
-          <b>📜 NPC 幕后交互簿（非聊天 · 动作/交易/冲突/赠物与余波 · 0 额外请求）</b>
+          <b>🎬 幕后支线导演（进行中 / 近期大事件）</b>
+          <div class="nl4-card-list" style="margin-top:8px">
+            ${(() => {
+              const allArcs = Array.isArray(w.arcs) ? w.arcs : [];
+              const activeArcs = allArcs.filter((a) => a && a.status === "active");
+              const recentDone = allArcs.filter((a) => a && a.status !== "active").slice(0, 3);
+              if (!activeArcs.length && !recentDone.length) {
+                return '<div class="nl4-muted">暂无幕后支线。开启后会自动挑 1~2 名离场或沉寂角色，贴合世界书与人设展开多拍个人大事件并在出场时交棒主剧情。</div>';
+              }
+              const renderArcCard = (a, isActive) => {
+                const statusBadge = isActive
+                  ? `<span class="nl4-badge nl4-badge-scene">第 ${esc(a.step)}/${esc(a.totalSteps)} 拍</span>`
+                  : `<span class="nl4-badge">${a.status === "handover" ? "已交棒" : "已落幕"}</span>`;
+                return `<div class="nl4-card">
+                  <div class="nl4-card-head">
+                    <div class="nl4-row-gap">${statusBadge}<b>${esc(a.npc)}${a.partner ? ` × ${esc(a.partner)}` : ""}</b>${a.motif ? `<span class="nl4-badge">${esc(a.motif)}</span>` : ""}${a.title ? `<span>「${esc(a.title)}」</span>` : ""}${a.location ? ` <span class="nl4-muted">@${esc(a.location)}</span>` : ""}</div>
+                    <div class="nl4-row-gap">${a.outcomeTone ? `<span class="nl4-badge nl4-ix-trade">${esc(a.outcomeTone)}</span>` : ""}${isActive ? `<button type="button" class="nl4-btn nl4-btn-sm" data-act="close-arc" data-id="${esc(a.id)}">结束</button>` : `<button type="button" class="nl4-btn nl4-btn-sm nl4-btn-danger" data-act="del-arc" data-id="${esc(a.id)}">删</button>`}</div>
+                  </div>
+                  ${a.lastBeatSummary ? `<div>${esc(a.lastBeatSummary)}</div>` : ""}
+                  ${a.fallout ? `<div class="nl4-ix-fallout"><b>余波：</b>${esc(a.fallout)}</div>` : ""}
+                </div>`;
+              };
+              return [...activeArcs.map((a) => renderArcCard(a, true)), ...recentDone.map((a) => renderArcCard(a, false))].join("");
+            })()}
+          </div>
+        </div>
+
+        <div class="nl4-box">
+          <b>📜 NPC 幕后交互簿与关系网（非聊天 · 动作/交易/冲突/赠物与余波 · 0 额外请求）</b>
+          ${(() => {
+            const rels = Array.isArray(w.relations) ? w.relations : [];
+            if (!rels.length) return "";
+            return `<details style="margin-top:8px">
+              <summary class="nl4-muted" style="cursor:pointer">🕸️ 人物关系网（${rels.length} 对 · 自动沉淀 · 可删）</summary>
+              <div class="nl4-card-list" style="margin-top:6px">
+                ${rels
+                  .slice(0, 15)
+                  .map((r) => {
+                    const toneClass = /^(结怨|情敌|掌握把柄|暗中掌握\/盯梢)$/.test(r.tag || "")
+                      ? "nl4-ix-danger"
+                      : /^(盟友|亲属\/同门|人情)$/.test(r.tag || "")
+                        ? "nl4-ix-ally"
+                        : "";
+                    return `<div class="nl4-card">
+                      <div class="nl4-card-head">
+                        <div class="nl4-row-gap"><span class="nl4-badge nl4-ix-badge ${toneClass}">${esc(r.tag || "关联")}</span><b>${esc((r.npcs || []).join(" × "))}</b>${r.secretTo ? `<span class="nl4-badge">单向:${esc(r.secretTo)}</span>` : ""}</div>
+                        <button type="button" class="nl4-btn nl4-btn-sm nl4-btn-danger" data-act="del-relation" data-id="${esc(r.id)}">删</button>
+                      </div>
+                      ${r.note ? `<div class="nl4-muted">${esc(r.note)}</div>` : ""}
+                    </div>`;
+                  })
+                  .join("")}
+              </div>
+            </details>`;
+          })()}
           <div class="nl4-card-list" style="margin-top:8px">
             ${(() => {
               const interactions = Array.isArray(w.interactions) ? w.interactions : [];
               if (!interactions.length) {
-                return '<div class="nl4-muted">暂无幕后交互。当两位离场或关联角色在剧情外发生交易、赠物、合作、争执或暗算等实事时，会连同实质余波记录于此（仅参与者知情，出场后自然留痕）。</div>';
+                return '<div class="nl4-muted">暂无幕后交互。当两位离场或关联角色在剧情外发生交易、赠物、合作、争执或暗算等实事时，会连同实质余波记录于此（仅知情方可见，出场后自然留痕）。</div>';
               }
               return interactions
                 .slice(0, 10)
@@ -1117,9 +1171,10 @@ export function mountUi(host, engine) {
                       : /^(合作|结盟|求助)$/.test(kind)
                         ? "nl4-ix-ally"
                         : "";
+                  const oneWayBadge = it.visibility === "oneway" ? '<span class="nl4-badge">单向</span>' : "";
                   return `<div class="nl4-card">
                     <div class="nl4-card-head">
-                      <div class="nl4-row-gap"><span class="nl4-badge nl4-ix-badge ${toneClass}">${esc(kind)}</span><b>${esc((it.npcs || []).join(" × "))}</b>${it.location ? ` <span class="nl4-muted">@${esc(it.location)}</span>` : ""}${it.storyTime ? ` <span class="nl4-muted">· ${esc(it.storyTime)}</span>` : ""}</div>
+                      <div class="nl4-row-gap"><span class="nl4-badge nl4-ix-badge ${toneClass}">${esc(kind)}</span>${oneWayBadge}<b>${esc((it.npcs || []).join(" × "))}</b>${it.location ? ` <span class="nl4-muted">@${esc(it.location)}</span>` : ""}${it.storyTime ? ` <span class="nl4-muted">· ${esc(it.storyTime)}</span>` : ""}</div>
                       <button type="button" class="nl4-btn nl4-btn-sm nl4-btn-danger" data-act="del-interaction" data-id="${esc(it.id)}">删</button>
                     </div>
                     <div>${esc(it.summary)}</div>
@@ -1361,6 +1416,15 @@ export function mountUi(host, engine) {
               </select>`
             })}
             ${renderToggleRow({ title: "启用 NPC 幕后交集（0 额外请求）", desc: "允许离场或关联 NPC 在剧情外私下碰面/传信/交易，并仅写入参与者知情账本", attrs: 'data-lw="npcInteractionsEnabled"', checked: lw.npcInteractionsEnabled !== false })}
+            ${renderControlRow({
+              title: "幕后支线导演（大事件活动）",
+              desc: "自动替闲置离场角色结合人设与世界书编排 2~4 拍个人大事件，出场时顺势交棒主剧情（0 额外请求）",
+              controlHtml: `<select class="nl4-input nl4-select-sm" data-lw="arcIntensity">
+                <option value="off" ${lw.arcIntensity === "off" ? "selected" : ""}>关闭 · 纯生活流</option>
+                <option value="normal" ${(lw.arcIntensity || "normal") === "normal" ? "selected" : ""}>标准 · 推荐（同时最多 1 条）</option>
+                <option value="lively" ${lw.arcIntensity === "lively" ? "selected" : ""}>群像大戏（同时最多 2 条）</option>
+              </select>`
+            })}
             ${renderControlRow({
               title: "世界阻力 / 真实度",
               desc: "柔和几乎 0 额外消耗；写实/硬核让 NPC 按利益算计、拒绝或设局，幕后也会遇真实挫折",
@@ -1783,6 +1847,32 @@ export function mountUi(host, engine) {
       return;
     }
 
+    if (act === "close-arc") {
+      const arcs = engine.getChatState().world?.arcs || [];
+      const target = arcs.find((a) => a && a.id === actBtn.dataset.id);
+      if (target) {
+        target.status = "done";
+        target.surfacedOnStage = true;
+        await engine.persistState(null, false);
+        notify("info", `已结束支线「${target.title || target.npc}」`);
+      }
+      return;
+    }
+
+    if (act === "del-arc") {
+      const w = engine.getChatState().world;
+      w.arcs = (w.arcs || []).filter((a) => a && a.id !== actBtn.dataset.id);
+      await engine.persistState(null, false);
+      return;
+    }
+
+    if (act === "del-relation") {
+      const w = engine.getChatState().world;
+      w.relations = (w.relations || []).filter((r) => r && r.id !== actBtn.dataset.id);
+      await engine.persistState(null, false);
+      return;
+    }
+
     if (act === "fill-extra-body") {
       const presets = {
         qwen: '{"enable_thinking":false}',
@@ -2002,8 +2092,11 @@ export function mountUi(host, engine) {
       if (box) {
         const chatState = engine.getChatState();
         const settings = engine.getSettings();
-        const recent = host.chat.getRecentAssistantMessages(1)[0]?.message || "";
-        const inScene = new Set(detectInSceneNpcs(extractNarrativeForPresence(recent), chatState.npcs));
+        const latestAssist = host.chat.getRecentAssistantMessages(1)[0];
+        const recent = latestAssist?.message || "";
+        const inScene = new Set(
+          resolveEffectiveInScene(chatState, recent, { currentFloor: latestAssist?.message_id ?? null })
+        );
         const godView = settings.livingWorld?.godView === true;
         const allNames = Object.keys(chatState.npcs || {});
         const q = rosterFilter.trim().toLowerCase();

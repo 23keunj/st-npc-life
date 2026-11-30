@@ -351,6 +351,109 @@ export function resetPersonaRefCache() {
   personaRefCache.clear();
 }
 
+const SOUL_KW_RE =
+  /(性格|脾气|原则|底线|禁忌|执念|目标|动机|背景|经历|人际|关系|秘密|弱点|习惯|喜好|厌恶|势力|身份|立场|心理|擅长|做事)/;
+const APPEAR_HEAD_RE =
+  /^(?:#{1,4}\s*|【)?(?:外貌|长相|身材|三围|穿搭|衣着|服饰|声音|尺寸|外在|容貌)/;
+const APPEAR_SENT_RE =
+  /(身高|体重|三围|胸围|腰围|臀围|发色|瞳色|肌肤|皮肤|睫毛|穿着|身穿|长发|短发|黑发|白发|金发|银发|唇色)/;
+
+/**
+ * Extract behavior-driving "soul" (personality, bottom-lines, background, goals, ties) while pushing appearance fluff aside.
+ */
+export function extractPersonaSoul(rawText, npcName = "", cap = 420) {
+  const clean = extractNarrativeForPresence(stripEjsTemplates(String(rawText || ""))).trim();
+  if (!clean) return "";
+  const safeCap = Math.max(80, Number(cap) || 420);
+  if (clean.length <= safeCap) return clean;
+
+  const rawBlocks = clean
+    .split(/\n(?=#{1,4}\s|【[^】]{1,16}】|(?:性格|脾气|外貌|长相|身材|穿搭|衣着|服饰|背景|经历|人际|关系|目标|底线|禁忌|秘密|习惯|喜好|厌恶|势力|身份|弱点|特点)[:：])|\n{2,}/)
+    .map((b) => b.trim())
+    .filter(Boolean);
+
+  let units = [];
+  if (rawBlocks.length > 1) {
+    units = rawBlocks.map((text, idx) => {
+      const bodyAfterHead = text.slice(Math.min(text.length, 16));
+      const isAppearOnly = APPEAR_HEAD_RE.test(text) && !SOUL_KW_RE.test(bodyAfterHead);
+      let score = 0;
+      if (isAppearOnly) score -= 12;
+      else if (SOUL_KW_RE.test(text)) score += 10;
+      if (npcName && text.includes(npcName)) score += 6;
+      if (idx === 0 && !isAppearOnly) score += 3;
+      return { idx, text, score };
+    });
+  } else {
+    const sents = clean
+      .split(/(?<=[。！？\n]+)/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    units = sents.map((text, idx) => {
+      const hasSoul = SOUL_KW_RE.test(text);
+      const isAppear = !hasSoul && APPEAR_SENT_RE.test(text);
+      let score = 0;
+      if (isAppear) score -= 10;
+      else if (hasSoul) score += 10;
+      if (idx === 0 && !isAppear) score += 4;
+      return { idx, text, score };
+    });
+  }
+
+  const ranked = [...units].sort((a, b) => b.score - a.score || a.idx - b.idx);
+  const picked = [];
+  let used = 0;
+  for (const item of ranked) {
+    if (picked.length > 0 && item.score < 0) continue;
+    const sep = picked.length > 0 ? 1 : 0;
+    if (used + sep + item.text.length <= safeCap) {
+      picked.push(item);
+      used += sep + item.text.length;
+    } else if (picked.length === 0) {
+      picked.push({ idx: item.idx, text: `${item.text.slice(0, Math.max(40, safeCap - 6))}…(已精简)` });
+      break;
+    }
+  }
+  picked.sort((a, b) => a.idx - b.idx);
+  return picked.map((p) => p.text).join(rawBlocks.length > 1 ? "\n" : "");
+}
+
+/**
+ * Extract a specific NPC's persona snippet from the SillyTavern character card without leaking unintroduced characters.
+ */
+export function extractNpcSnippetFromCard(cardInfo, npcName, aliases = [], cap = 420) {
+  if (!cardInfo || typeof cardInfo !== "object" || !npcName) return "";
+  const safeCap = Math.max(80, Number(cap) || 420);
+  const cardName = String(cardInfo.name || "").trim();
+  const isSingleCard = Boolean(cardName && textMentionsNpc(cardName, npcName, aliases));
+  if (isSingleCard) {
+    const merged = [cardInfo.personality, cardInfo.description].filter(Boolean).join("\n\n");
+    return extractPersonaSoul(merged, npcName, safeCap);
+  }
+
+  const descClean = extractNarrativeForPresence(stripEjsTemplates(String(cardInfo.description || ""))).trim();
+  const matchedBlocks = [];
+  if (descClean) {
+    const blocks = descClean
+      .split(/\n(?=#{1,4}\s|【[^】]{1,16}】)|\n{2,}/)
+      .map((b) => b.trim())
+      .filter(Boolean);
+    for (const blk of blocks) {
+      if (textMentionsNpc(blk, npcName, aliases)) {
+        matchedBlocks.push(blk);
+      }
+    }
+  }
+  if (!matchedBlocks.length && cardInfo.personality) {
+    const persClean = extractNarrativeForPresence(stripEjsTemplates(String(cardInfo.personality))).trim();
+    if (persClean && textMentionsNpc(persClean, npcName, aliases)) {
+      matchedBlocks.push(persClean);
+    }
+  }
+  if (!matchedBlocks.length) return "";
+  return extractPersonaSoul(matchedBlocks.join("\n\n"), npcName, safeCap);
+}
+
 /**
  * Attach persona reference ONCE on initial card creation or when worldbook persona text changes.
  * Skips re-sending once card already has a stable 身份锚点 (>= 8 chars) and hash matches.
@@ -365,13 +468,15 @@ export function attachPersonaRefSmart(card, npcName, rawRef, opts = {}) {
   const key = `${String(opts.chatId || "")}|${String(npcName || "")}`;
   const hash = fastHash(clean);
   const hasAnchor = String(card["身份锚点"] || "").trim().length >= 8;
-  if (hasAnchor && personaRefCache.get(key) === hash) return 0;
+  if (!opts.forceRefresh && hasAnchor && personaRefCache.get(key) === hash) return 0;
 
   const budget = Number.isFinite(Number(opts.remainingBudget)) ? Math.max(0, Number(opts.remainingBudget)) : 600;
-  const cap = Math.min(600, budget);
+  const maxCap = Number.isFinite(Number(opts.cap)) && Number(opts.cap) > 0 ? Math.round(Number(opts.cap)) : 600;
+  const cap = Math.min(maxCap, budget);
   if (cap < 60) return 0;
 
-  const clipped = clean.length > cap ? `${clean.slice(0, cap)}…(已精简)` : clean;
+  const soul = extractPersonaSoul(clean, npcName, cap);
+  const clipped = soul || (clean.length > cap ? `${clean.slice(0, cap)}…(已精简)` : clean);
   card["人设参考"] = clipped;
   personaRefCache.set(key, hash);
   return clipped.length;
@@ -441,4 +546,107 @@ export function parseElapsedDays(prevDateStr, nextDateStr, text = "") {
     }
   }
   return maxDays;
+}
+
+/**
+ * Compute character-bigram Jaccard similarity in [0, 1] after stripping punctuation & whitespace.
+ */
+export function computeTextSimilarity(a, b) {
+  const norm = (s) =>
+    String(s || "")
+      .toLowerCase()
+      .replace(/[\s，。！？、；：“”‘’（）()【】\[\]{}<>《》—\-·.,!?;:'"~`@#$%^&*+=|\\\/_]+/g, "");
+  const na = norm(a);
+  const nb = norm(b);
+  if (!na || !nb) return 0;
+  if (na === nb) return 1;
+  if (na.length < 2 || nb.length < 2) {
+    return na.includes(nb) || nb.includes(na) ? 0.5 : 0;
+  }
+  const bigrams = (str) => {
+    const set = new Set();
+    for (let i = 0; i < str.length - 1; i++) {
+      set.add(str.slice(i, i + 2));
+    }
+    return set;
+  };
+  const setA = bigrams(na);
+  const setB = bigrams(nb);
+  let inter = 0;
+  for (const bg of setA) {
+    if (setB.has(bg)) inter++;
+  }
+  const union = setA.size + setB.size - inter;
+  return union > 0 ? inter / union : 0;
+}
+
+function parseStoryTimestampMinutes(str) {
+  const s = String(str || "").trim();
+  if (!s) return null;
+  const dt = s.match(/(\d{3,4})[-年/.](\d{1,2})[-月/.](\d{1,2})(?:[T\s,，]*(\d{1,2})[:：时点](\d{1,2})?)?/);
+  if (dt) {
+    const ms = Date.UTC(
+      Number(dt[1]),
+      Number(dt[2]) - 1,
+      Number(dt[3]),
+      dt[4] != null ? Number(dt[4]) : 0,
+      dt[5] != null ? Number(dt[5]) : 0
+    );
+    return Number.isFinite(ms) ? Math.round(ms / 60000) : null;
+  }
+  return null;
+}
+
+function parseClockOnlyMinutes(str) {
+  const m = String(str || "").match(/\b(\d{1,2})[:：](\d{2})\b/);
+  if (!m) return null;
+  const hh = Number(m[1]);
+  const mm = Number(m[2]);
+  if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return null;
+  return hh * 60 + mm;
+}
+
+/**
+ * Estimate non-negative story time gap in minutes from prevTime/nextTime stamps and narrative prose cues.
+ */
+export function estimateStoryTimeGapMinutes(prevTime, nextTime, prose = "") {
+  let maxMin = Math.max(0, parseElapsedDays(prevTime, nextTime, prose) * 1440);
+
+  const pMin = parseStoryTimestampMinutes(prevTime);
+  const nMin = parseStoryTimestampMinutes(nextTime);
+  if (pMin != null && nMin != null && nMin > pMin) {
+    maxMin = Math.max(maxMin, nMin - pMin);
+  } else if (pMin == null && nMin == null) {
+    const pc = parseClockOnlyMinutes(prevTime);
+    const nc = parseClockOnlyMinutes(nextTime);
+    if (pc != null && nc != null && nc > pc) {
+      maxMin = Math.max(maxMin, nc - pc);
+    }
+  }
+
+  const s = String(prose || "");
+  if (s) {
+    if (/(?:半小时|半个钟头|半个时辰)/.test(s)) {
+      maxMin = Math.max(maxMin, 30);
+    }
+    const hourRe = /([一二两三四五六七八九十\d]+)\s*(个?(?:小时|钟头|时辰))/g;
+    let hm;
+    while ((hm = hourRe.exec(s)) !== null) {
+      const val = parseChineseNum(hm[1]);
+      if (Number.isFinite(val) && val > 0) {
+        const unit = hm[2].includes("时辰") ? 120 : 60;
+        maxMin = Math.max(maxMin, Math.round(val * unit));
+      }
+    }
+    if (/(?:几个小时|数小时|几个时辰|数个时辰)/.test(s)) {
+      maxMin = Math.max(maxMin, 120);
+    }
+    if (
+      /(?:到了|已是|已近|转眼|渐近|临近|直到|待到)[\u4e00-\u9fff]{0,4}(?:午后|下午|傍晚|黄昏|入夜|夜里|深夜|半夜|凌晨|清晨|次日|第二天|翌日)/.test(s) ||
+      /(?:^|[\n。！？…，\s])(?:午后|傍晚|黄昏|入夜|深夜|凌晨|清晨|次日|第二天|翌日)/.test(s)
+    ) {
+      maxMin = Math.max(maxMin, 120);
+    }
+  }
+  return maxMin;
 }

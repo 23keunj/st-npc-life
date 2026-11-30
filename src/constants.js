@@ -1,4 +1,4 @@
-export const VERSION = "4.2.3";
+export const VERSION = "4.3.0";
 export const PLUGIN_NAME = "NPC Life · 活世界";
 
 // Brand-new independent storage keys (zero collision with legacy Bifa)
@@ -20,6 +20,8 @@ export const MAX_RUMORS = 20;
 export const MAX_QUEUE = 12;
 export const MAX_WORLD_TRENDS = 5;
 export const MAX_INTERACTIONS = 15;
+export const MAX_ARCS = 12;
+export const MAX_RELATIONS = 30;
 
 export const WB_FIELD_DEFS = [
   { key: "身份锚点", label: "身份锚点", group: "core" },
@@ -113,6 +115,7 @@ export function createDefaultSettings() {
       stageInjectDepth: 1,
       stageInjectRole: "system", // "system" | "user"
       npcInteractionsEnabled: true, // 0-extra-request off-stage NPC-to-NPC interactions
+      arcIntensity: "normal", // "off" | "normal" | "lively": off-stage multi-beat arc director
       encounterFrequency: "normal", // "off" | "low" | "normal" | "high"
       worldFriction: "gentle", // "gentle" | "realistic" | "hardcore"
       isolatedNpcCalls: false,
@@ -152,6 +155,14 @@ export function createEmptyChatState() {
       queue: [],
       trends: [], // [{ id, location, content, scope, status, storyTime, createdAt }]
       interactions: [], // [{ id, npcs, location, summary, storyTime, createdAt }]
+      relations: [], // [{ id, npcs, tag, note, secretTo, updatedFloor, storyTime }]
+      arcs: [], // [{ id, npc, partner, title, motif, status, step, totalSteps, outcomeTone, lastBeatSummary, fallout, location, surfacedOnStage, startedFloor, lastStepFloor, lastStoryTime }]
+      arcMeta: {
+        nextArcFloor: -1,
+        recentMotifs: [],
+        npcRecentTitles: {},
+        npcActivityTrack: {}
+      },
       clocks: [],
       deceased: {}, // { [name]: { at, reason, clockId, revealed, revealedAt, location, traces } }
       clockScanHashes: [],

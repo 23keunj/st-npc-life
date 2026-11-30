@@ -1,9 +1,11 @@
-import { KEYS, MAX_INTERACTIONS, MAX_QUEUE, MAX_RUMORS, MAX_TERMINAL_LEDGER, MAX_WORLD_TRENDS, NPC_STANCES } from "./constants.js";
+import { KEYS, MAX_ARCS, MAX_INTERACTIONS, MAX_QUEUE, MAX_RELATIONS, MAX_RUMORS, MAX_TERMINAL_LEDGER, MAX_WORLD_TRENDS, NPC_STANCES } from "./constants.js";
 import { callSubApi, parseJsonRobust } from "./api.js";
 import { buildClockMainDirectives, isDeceased } from "./clocks.js";
 import {
+  computeTextSimilarity,
   detectExplicitOoc,
   detectInSceneNpcs,
+  estimateStoryTimeGapMinutes,
   extractLocationAnchors,
   extractNarrativeForPresence,
   fastHash,
@@ -265,6 +267,12 @@ export function updatePresenceAndSnapshots(
       }
     }
   }
+  for (const arc of chatState.world?.arcs || []) {
+    if (!arc || arc.status !== "done" || arc.surfacedOnStage) continue;
+    if (inSceneSet.has(arc.npc) && (Number(arc.lastStepFloor) || -1) < safeFloor) {
+      arc.surfacedOnStage = true;
+    }
+  }
   if (anyUninvitedArrival) {
     meta.lastGlobalEncounterFloor = safeFloor;
   }
@@ -274,7 +282,7 @@ export function updatePresenceAndSnapshots(
 }
 
 const MEMORY_OR_DISTANT_MENTION_RE =
-  /(想起|想到|听说|记得|提起|聊起|不知.{0,4}怎么样|不知道.{0,4}怎么样|想念|远在|外地|出国)/;
+  /(想起|想到|听说|记得|提起|聊起|问起|打听|提及|谈起|谈及|讲起|见过.{0,8}吗|见到.{0,8}吗|不知.{0,4}怎么样|不知道.{0,4}怎么样|想念|远在|外地|出国)/;
 
 /**
  * Authoritative in-scene NPC resolver:
@@ -381,7 +389,12 @@ export function buildReunionDeltaSummary(chatState, name, currentFloor = 0) {
     lines.push(`听闻风声：${rumors[rumors.length - 1].fact}`);
   }
   const latestIx = (chatState.world?.interactions || []).find(
-    (it) => it && Array.isArray(it.npcs) && it.npcs.includes(name) && it.summary
+    (it) =>
+      it &&
+      Array.isArray(it.npcs) &&
+      it.npcs.includes(name) &&
+      it.summary &&
+      !(it.visibility === "oneway" && Array.isArray(it.awareNpcs) && it.awareNpcs.length && !it.awareNpcs.includes(name))
   );
   if (latestIx) {
     const others = latestIx.npcs.filter((x) => x !== name);
@@ -417,12 +430,143 @@ export function inferInteractionKind(rawKind = "", summary = "") {
   return "互动";
 }
 
+const ONEWAY_STEALTH_RE =
+  /(偷听|偷窥|跟踪|盯梢|暗中观察|暗中监视|背地告密|偷偷潜入|暗中查探|未察觉|未被发现)/;
+const MUTUAL_EXPOSED_RE =
+  /(当场撞破|当场被发现|对质|正面冲突|被抓现行|撕破脸|反杀)/;
+
+const RELATION_STRONG_TAGS = new Set(["结怨", "情敌", "亲属/同门", "上下级", "盟友", "掌握把柄", "暗中掌握/盯梢"]);
+
 /**
- * Record an off-stage NPC-to-NPC interaction (0 extra requests) and write participant-only facts to ledger.
+ * Maintain lightweight long-term NPC-to-NPC relations (max MAX_RELATIONS pairs, rollback-safe).
+ */
+export function upsertNpcRelation(
+  chatState,
+  { npcs = [], tag = "关联", note = "", secretTo = "", clearSecret = false, floorId = -1, storyTime = "" } = {}
+) {
+  if (!chatState?.world) return null;
+  if (!Array.isArray(chatState.world.relations)) chatState.world.relations = [];
+
+  const uniqueNpcs = Array.from(
+    new Set(
+      (Array.isArray(npcs) ? npcs : [])
+        .map((n) => String(n || "").trim())
+        .filter((n) => n && chatState.npcs?.[n] && !isDeceased(chatState, n))
+    )
+  ).slice(0, 2);
+  if (uniqueNpcs.length < 2) return null;
+
+  const sig = [...uniqueNpcs].sort().join("|");
+  const cleanTag = String(tag || "关联").trim().slice(0, 12) || "关联";
+  const cleanNote = String(note || "").trim().slice(0, 160);
+  const cleanSecret = String(secretTo || "").trim();
+  const safeFloor = Number.isSafeInteger(Number(floorId)) ? Number(floorId) : -1;
+  const curTime = String(storyTime || chatState.storyTime || "").trim();
+
+  const existing = chatState.world.relations.find(
+    (r) => r && Array.isArray(r.npcs) && [...r.npcs].sort().join("|") === sig
+  );
+  if (existing) {
+    if (existing.tag === "戒备" && (cleanTag === "戒备" || cleanTag === "结怨")) {
+      existing.tag = "结怨";
+    } else if (cleanTag !== "关联" || !RELATION_STRONG_TAGS.has(existing.tag)) {
+      existing.tag = cleanTag;
+    }
+    if (cleanNote) existing.note = cleanNote;
+    if (cleanSecret) existing.secretTo = cleanSecret;
+    else if (clearSecret) existing.secretTo = "";
+    if (safeFloor >= 0) existing.updatedFloor = safeFloor;
+    if (curTime) existing.storyTime = curTime;
+    return existing;
+  }
+
+  const entry = {
+    id: `rel_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+    npcs: uniqueNpcs,
+    tag: cleanTag,
+    note: cleanNote,
+    secretTo: cleanSecret,
+    updatedFloor: safeFloor,
+    storyTime: curTime
+  };
+  chatState.world.relations.unshift(entry);
+  if (chatState.world.relations.length > MAX_RELATIONS) {
+    chatState.world.relations = chatState.world.relations.slice(0, MAX_RELATIONS);
+  }
+  return entry;
+}
+
+/**
+ * Bootstrap obvious NPC-to-NPC relations ONLY from explicit text cues inside NPC cards (NEVER infers rivalry from bondScore).
+ */
+export function syncInitialRelationsFromCards(chatState, floorId = 0) {
+  const entries = Object.entries(chatState?.npcs || {}).filter(
+    ([name, c]) => c && c.tracked !== false && !isDeceased(chatState, name)
+  );
+  if (entries.length < 2) return 0;
+
+  const existingSigs = new Set(
+    (chatState.world?.relations || [])
+      .filter((r) => r && Array.isArray(r.npcs) && r.npcs.length >= 2)
+      .map((r) => [...r.npcs].sort().join("|"))
+  );
+
+  let added = 0;
+  for (let i = 0; i < entries.length; i++) {
+    const [aName, aCard] = entries[i];
+    const aBlob = `${aCard["身份锚点"] || ""} ${aCard["心事"] || ""}`;
+    if (!aBlob.trim()) continue;
+    for (let j = i + 1; j < entries.length; j++) {
+      const [bName, bCard] = entries[j];
+      const sig = [aName, bName].sort().join("|");
+      if (existingSigs.has(sig)) continue;
+      const bBlob = `${bCard["身份锚点"] || ""} ${bCard["心事"] || ""}`;
+      const aMentionsB = textMentionsNpc(aBlob, bName, bCard.aliases);
+      const bMentionsA = textMentionsNpc(bBlob, aName, aCard.aliases);
+      if (!aMentionsB && !bMentionsA) continue;
+
+      const combined = `${aBlob} ${bBlob}`;
+      let tag = "熟人";
+      if (/(宿敌|死敌|仇敌|仇人|敌人|积怨|决裂)/.test(combined)) tag = "结怨";
+      else if (/(情敌|争风吃醋)/.test(combined)) tag = "情敌";
+      else if (/(师父|师姐|师妹|师兄|师弟|姐姐|妹妹|哥哥|弟弟|父亲|母亲|家人|同门)/.test(combined)) tag = "亲属/同门";
+      else if (/(上司|手下|主子|效忠|听命|部下)/.test(combined)) tag = "上下级";
+      else if (/(闺蜜|挚友|好友|死党|搭档|同伙|盟友)/.test(combined)) tag = "盟友";
+
+      const noteSrc = aMentionsB ? aCard["身份锚点"] || aCard["心事"] : bCard["身份锚点"] || bCard["心事"];
+      const res = upsertNpcRelation(chatState, {
+        npcs: [aName, bName],
+        tag,
+        note: String(noteSrc || "").trim().slice(0, 60),
+        floorId,
+        storyTime: chatState.storyTime
+      });
+      if (res) {
+        existingSigs.add(sig);
+        added++;
+      }
+    }
+  }
+  return added;
+}
+
+/**
+ * Record an off-stage NPC-to-NPC interaction (0 extra requests) with one-way stealth anti-omniscience & relation sync.
  */
 export function upsertNpcInteraction(
   chatState,
-  { kind = "", npcs = [], location = "", summary = "", fallout = "", rumor = "", storyTime = "" } = {}
+  {
+    kind = "",
+    npcs = [],
+    location = "",
+    summary = "",
+    fallout = "",
+    rumor = "",
+    storyTime = "",
+    oneWay = false,
+    awareNpcs = null,
+    floorId = -1
+  } = {}
 ) {
   const cleanSummary = String(summary || "").trim();
   if (!cleanSummary || cleanSummary.length < 4) return null;
@@ -446,6 +590,17 @@ export function upsertNpcInteraction(
   const loc = String(location || "").trim();
   const cleanKind = inferInteractionKind(kind, cleanSummary);
   const cleanFallout = String(fallout || "").trim();
+  const blob = `${cleanSummary} ${cleanFallout}`;
+  const isOneWay =
+    Boolean(oneWay) ||
+    /^(暗中|偷听|跟踪|盯梢|窥伺)$/.test(cleanKind) ||
+    (ONEWAY_STEALTH_RE.test(blob) && !MUTUAL_EXPOSED_RE.test(blob));
+
+  const resolvedAware = Array.isArray(awareNpcs)
+    ? awareNpcs.map((n) => String(n || "").trim()).filter((n) => uniqueNpcs.includes(n))
+    : [];
+  const awareList = isOneWay ? (resolvedAware.length ? resolvedAware : [uniqueNpcs[0]]) : uniqueNpcs;
+
   const entry = {
     id: `ix_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
     kind: cleanKind,
@@ -454,6 +609,8 @@ export function upsertNpcInteraction(
     summary: cleanSummary,
     fallout: cleanFallout,
     surfacedBy: [],
+    visibility: isOneWay ? "oneway" : "mutual",
+    awareNpcs: awareList,
     storyTime: String(storyTime || chatState.storyTime || "").trim(),
     createdAt: Date.now()
   };
@@ -462,20 +619,38 @@ export function upsertNpcInteraction(
     chatState.world.interactions = chatState.world.interactions.slice(0, MAX_INTERACTIONS);
   }
 
-  for (const name of uniqueNpcs) {
+  for (const name of awareList) {
     const others = uniqueNpcs.filter((x) => x !== name);
     recordKnows(chatState, {
       npc: name,
-      fact: `[${loc || "私下"}·${cleanKind}] 与${others.join("、")}：${cleanSummary}${cleanFallout ? `（余波：${cleanFallout}）` : ""}`,
+      fact: `[${loc || "私下"}·${cleanKind}${isOneWay ? "(暗中)" : ""}] 对${others.join("、")}：${cleanSummary}${cleanFallout ? `（余波：${cleanFallout}）` : ""}`,
       source: "peer",
       storyTime: entry.storyTime
     });
   }
 
+  let relTag = "关联";
+  if (isOneWay) relTag = "暗中掌握/盯梢";
+  else if (/^(争执|暗算)$/.test(cleanKind)) relTag = "结怨";
+  else if (cleanKind === "撞破") relTag = "掌握把柄";
+  else if (/^(合作|结盟)$/.test(cleanKind)) relTag = "盟友";
+  else if (/^(求助|赠物)$/.test(cleanKind)) relTag = "人情";
+  else if (cleanKind === "交易") relTag = "交易往来";
+
+  upsertNpcRelation(chatState, {
+    npcs: uniqueNpcs.slice(0, 2),
+    tag: relTag,
+    note: cleanFallout || cleanSummary.slice(0, 60),
+    secretTo: isOneWay ? awareList[0] : "",
+    clearSecret: !isOneWay,
+    floorId,
+    storyTime: entry.storyTime
+  });
+
   const cleanRumor = String(rumor || "").trim();
   if (cleanRumor) {
     pushRumor(chatState, {
-      originNpc: uniqueNpcs[0],
+      originNpc: awareList[0] || uniqueNpcs[0],
       location: loc,
       content: cleanRumor
     });
@@ -725,15 +900,18 @@ export function estimateSoftDistance(card, playerLocation = "", recentReply = ""
 /**
  * Strictly anti-omniscient off-stage emotional & travel nudges for high-bond NPCs (NEVER leaks playerLocation or companions).
  */
-export function formatHighBondOffstageHints(chatState, currentFloor = 0, settings = null, inSceneNames = []) {
+export function formatHighBondOffstageHints(chatState, currentFloor = 0, settings = null, inSceneNames = [], opts = {}) {
   const freq = settings?.livingWorld?.encounterFrequency || "normal";
   if (freq === "off") return "";
   const inSceneSet = new Set(inSceneNames || []);
+  const skipSet = new Set(Array.isArray(opts?.skipNpcs) ? opts.skipNpcs : []);
   const safeFloor = Number.isFinite(Number(currentFloor)) ? Number(currentFloor) : 0;
 
   const entries = [];
   for (const [name, card] of Object.entries(chatState?.npcs || {})) {
-    if (!card || card.tracked === false || isDeceased(chatState, name) || inSceneSet.has(name)) continue;
+    if (!card || card.tracked === false || isDeceased(chatState, name) || inSceneSet.has(name) || skipSet.has(name)) {
+      continue;
+    }
     if (!isHighBondNpc(card) || isBossAntagonist(card)) continue;
     const stance = resolveNpcStance(card);
     if (stance === "敌对" && (Number(card.intimateTurns) || 0) < 2) continue;
@@ -770,12 +948,23 @@ export function formatHighBondOffstageHints(chatState, currentFloor = 0, setting
               : `${name}（与主角高亲密 · 温和型）：已离场约 ${awayTurns} 轮，心里越来越惦记，打算忙完眼下事就找机会顺路去见主角、看看主角在干什么（严禁提前知晓主角所在）。`;
       }
     } else {
-      hint =
-        temper === "clingy"
-          ? `${name}（牵挂主角 · 粘人型）：离开主角约 ${awayTurns} 轮，心绪焦躁坐立不安，独处等待时的具体举动请贴合其粘人性格与既有剧情自然演绎。${matureFidelity}`
-          : temper === "restrained"
-            ? `${name}（深藏牵挂 · 克制型）：离开主角约 ${awayTurns} 轮，表面仍极力维持镇定矜持，却总在闲暇时分心想起主角、内心暗自隐忍或烦躁。${matureFidelity}`
-            : `${name}（牵挂主角 · 温和型）：离开主角约 ${awayTurns} 轮，忙自己事的间隙会不自觉走神想起主角、心事里流露想念。${matureFidelity}`;
+      const midTurns = Math.max(wait.phase1Turns + 1, Math.ceil((wait.phase1Turns + wait.seekTurns) / 2));
+      const isMidPrep = awayTurns >= midTurns && wait.seekTurns > wait.phase1Turns + 1;
+      if (isMidPrep) {
+        hint =
+          temper === "clingy"
+            ? `${name}（牵挂主角 · 粘人型中段）：离开约 ${awayTurns} 轮，耐性渐消，请写出一个具体消遣或小动作（挑想送的小物、收拾仪表、忍着不联系又忍不住打听近况等，勿干坐发呆）。${matureFidelity}`
+            : temper === "restrained"
+              ? `${name}（深藏牵挂 · 克制型中段）：离开约 ${awayTurns} 轮，面上照常办事却开始暗中替见主角找体面借口或悄悄备好相关物事（勿重复空想）。${matureFidelity}`
+              : `${name}（牵挂主角 · 温和型中段）：离开约 ${awayTurns} 轮，手头事渐入尾声，顺手替主角准备点小物或暗自留意能顺路碰面的去处。${matureFidelity}`;
+      } else {
+        hint =
+          temper === "clingy"
+            ? `${name}（牵挂主角 · 粘人型初段）：离开主角约 ${awayTurns} 轮，刚分开还带着余韵与焦躁，独处反应请贴合性格与既有剧情自然演绎。${matureFidelity}`
+            : temper === "restrained"
+              ? `${name}（深藏牵挂 · 克制型初段）：离开主角约 ${awayTurns} 轮，表面仍极力维持镇定矜持，却总在闲暇时分心想起主角、暗自压着心绪。${matureFidelity}`
+              : `${name}（牵挂主角 · 温和型初段）：离开主角约 ${awayTurns} 轮，忙自己日常的间隙会轻微走神想起主角。${matureFidelity}`;
+      }
     }
     entries.push({ score: computeEffectiveBond(card) + awayTurns * 2, line: `- ${hint}` });
   }
@@ -1363,6 +1552,797 @@ export function formatActiveWorldTrends(chatState) {
     .join("\n");
 }
 
+const ARC_MOTIFS_BY_STANCE = {
+  敌对: [
+    { motif: "争夺/竞逐", w: 25 },
+    { motif: "私下交易/押注", w: 25 },
+    { motif: "圈内裂变", w: 20 },
+    { motif: "秘密/危机", w: 15 },
+    { motif: "执念越界", w: 10 },
+    { motif: "外部突压", w: 5 }
+  ],
+  戒备: [
+    { motif: "争夺/竞逐", w: 25 },
+    { motif: "私下交易/押注", w: 25 },
+    { motif: "圈内裂变", w: 20 },
+    { motif: "秘密/危机", w: 15 },
+    { motif: "执念越界", w: 10 },
+    { motif: "外部突压", w: 5 }
+  ],
+  亲密: [
+    { motif: "外部突压", w: 25 },
+    { motif: "执念越界", w: 25 },
+    { motif: "秘密/危机", w: 20 },
+    { motif: "圈内裂变", w: 15 },
+    { motif: "争夺/竞逐", w: 10 },
+    { motif: "私下交易/押注", w: 5 }
+  ],
+  友善: [
+    { motif: "外部突压", w: 25 },
+    { motif: "执念越界", w: 20 },
+    { motif: "秘密/危机", w: 20 },
+    { motif: "圈内裂变", w: 15 },
+    { motif: "争夺/竞逐", w: 12 },
+    { motif: "私下交易/押注", w: 8 }
+  ],
+  中立: [
+    { motif: "争夺/竞逐", w: 20 },
+    { motif: "外部突压", w: 20 },
+    { motif: "秘密/危机", w: 20 },
+    { motif: "私下交易/押注", w: 15 },
+    { motif: "圈内裂变", w: 15 },
+    { motif: "执念越界", w: 10 }
+  ]
+};
+
+const OUTCOME_WEIGHTS_BY_FRICTION = {
+  gentle: [45, 30, 15, 10],
+  realistic: [25, 35, 25, 15],
+  hardcore: [15, 35, 20, 30]
+};
+const OUTCOME_TONES = ["顺风得手", "带代价惨胜", "意外转向", "受挫吃瘪"];
+
+function pickWeightedItem(items, seed) {
+  if (!Array.isArray(items) || !items.length) return null;
+  const total = items.reduce((acc, it) => acc + Math.max(1, Number(it.w) || 1), 0);
+  const h = parseInt(fastHash(seed), 36);
+  let target = (Number.isFinite(h) ? Math.abs(h) : 0) % total;
+  for (const it of items) {
+    const w = Math.max(1, Number(it.w) || 1);
+    if (target < w) return it;
+    target -= w;
+  }
+  return items[items.length - 1];
+}
+
+function ensureArcMeta(chatState) {
+  if (!chatState.world || typeof chatState.world !== "object") chatState.world = {};
+  if (!Array.isArray(chatState.world.arcs)) chatState.world.arcs = [];
+  if (!chatState.world.arcMeta || typeof chatState.world.arcMeta !== "object") {
+    chatState.world.arcMeta = { nextArcFloor: -1, recentMotifs: [], npcRecentTitles: {}, npcActivityTrack: {} };
+  }
+  const am = chatState.world.arcMeta;
+  if (!Number.isSafeInteger(Number(am.nextArcFloor))) am.nextArcFloor = -1;
+  if (!Array.isArray(am.recentMotifs)) am.recentMotifs = [];
+  if (!am.npcRecentTitles || typeof am.npcRecentTitles !== "object") am.npcRecentTitles = {};
+  if (!am.npcActivityTrack || typeof am.npcActivityTrack !== "object") am.npcActivityTrack = {};
+  return am;
+}
+
+/**
+ * Track per-NPC recent activities & semantic stagnation counters (mutates state ONLY in runUpdateTurn).
+ */
+export function recordNpcActivityProgress(
+  chatState,
+  { inSceneNames = [], floorId = 0, storyTime = "", narrativeText = "" } = {}
+) {
+  const am = ensureArcMeta(chatState);
+  const inSceneSet = new Set(inSceneNames || []);
+  const curTime = String(storyTime || chatState.storyTime || "").trim();
+
+  for (const [name, card] of Object.entries(chatState.npcs || {})) {
+    if (!card || card.tracked === false || isDeceased(chatState, name)) continue;
+    const prev = am.npcActivityTrack[name] || {
+      lastLoc: "",
+      staleCount: 0,
+      locStaleCount: 0,
+      recent: [],
+      lastStoryTime: ""
+    };
+    const curDoing = String(card["当前在做"] || "").trim();
+    const curLoc = String(card["位置"] || "").trim();
+    const recent = Array.isArray(prev.recent) ? [...prev.recent] : [];
+    const lastDoing = recent.length ? recent[recent.length - 1] : "";
+
+    let staleCount = Number(prev.staleCount) || 0;
+    if (inSceneSet.has(name)) {
+      staleCount = 0;
+    } else if (curDoing && lastDoing) {
+      const sim = computeTextSimilarity(curDoing, lastDoing);
+      const contPrefix = /^(继续|仍在|依旧|还是在|一直)/.test(curDoing);
+      staleCount = sim >= 0.32 || (contPrefix && sim >= 0.2) ? staleCount + 1 : 0;
+    } else if (!curDoing) {
+      staleCount = 0;
+    }
+
+    let locStaleCount = Number(prev.locStaleCount) || 0;
+    if (inSceneSet.has(name)) {
+      locStaleCount = 0;
+    } else if (curLoc && prev.lastLoc && curLoc === prev.lastLoc) {
+      locStaleCount += 1;
+    } else {
+      locStaleCount = 0;
+    }
+
+    if (curDoing && curDoing !== lastDoing) {
+      recent.push(curDoing);
+    }
+
+    am.npcActivityTrack[name] = {
+      lastLoc: curLoc || prev.lastLoc || "",
+      staleCount,
+      locStaleCount,
+      recent: recent.slice(-3),
+      lastStoryTime: curTime || prev.lastStoryTime || ""
+    };
+  }
+  return am.npcActivityTrack;
+}
+
+/**
+ * Deterministic Swipe-safe weighted roll for arc climax/ending tone.
+ */
+export function rollArcOutcomeTone(arcId, step, npcName, card, friction = "gentle") {
+  const base = OUTCOME_WEIGHTS_BY_FRICTION[friction] || OUTCOME_WEIGHTS_BY_FRICTION.gentle;
+  const w = [...base];
+  const injury = String(card?.["伤势/体力"] || "").trim();
+  if (injury && !/^(无|没有|暂无|无伤|良好|健康|正常)$/i.test(injury)) {
+    const shift = Math.min(10, Math.max(0, w[0] - 5));
+    w[0] -= shift;
+    w[1] += Math.ceil(shift / 2);
+    w[3] += Math.floor(shift / 2);
+  }
+  const items = OUTCOME_TONES.map((tone, idx) => ({ tone, w: Math.max(1, w[idx]) }));
+  const picked = pickWeightedItem(items, `${arcId}|${step}|${npcName}|${friction}`);
+  return picked?.tone || "带代价惨胜";
+}
+
+const PUBLIC_OPEN_AREA_RE =
+  /(街|市集|集市|夜市|茶楼|茶馆|酒馆|酒楼|客栈|咖啡|酒吧|商场|超市|广场|公园|码头|车站|学校|校园|学院|图书馆|药铺|医馆|商行|食堂|大厅|大堂|走廊|酒肆|坊市)/;
+const PRIVATE_HOME_RE = /(卧室|房间|家里|家中|私宅|公寓|宿舍|闺房|书房|屋里|客厅)/;
+
+function findPairRelation(chatState, aName, bName) {
+  const list = Array.isArray(chatState?.world?.relations) ? chatState.world.relations : [];
+  const sig = [aName, bName].sort().join("|");
+  return list.find((r) => r && Array.isArray(r.npcs) && [...r.npcs].sort().join("|") === sig) || null;
+}
+
+/**
+ * 3-Lane NPC Partner Matching:
+ * 1) Existing relation (allows remote visits/letters/retaliation);
+ * 2) Shared focus/world trend/cross-mention (never auto-infers rivalry from bondScore);
+ * 3) Shared public open area (excludes private homes).
+ */
+function resolvePartnerCandidate(chatState, targetName, excludedSet) {
+  const targetCard = chatState?.npcs?.[targetName];
+  if (!targetCard) return null;
+  const am = chatState?.world?.arcMeta;
+  const tLoc = String(targetCard["位置"] || "");
+  const tLocAnchors = extractLocationAnchors(tLoc);
+  const tBlob = `${targetCard["身份锚点"] || ""} ${targetCard["心事"] || ""} ${targetCard["藏起来的打算"] || ""} ${targetCard["当前目标"] || ""}`;
+  const activeTrendText = (chatState?.world?.trends || [])
+    .filter((t) => t && t.status === "active")
+    .map((t) => `${t.location || ""} ${t.content || ""}`)
+    .join(" ");
+
+  const pool = [];
+  for (const [other, oCard] of Object.entries(chatState?.npcs || {})) {
+    if (other === targetName || excludedSet.has(other) || !oCard || oCard.tracked === false || isDeceased(chatState, other)) {
+      continue;
+    }
+    const oLoc = String(oCard["位置"] || "");
+    const oBusy = `${oCard["当前在做"] || ""}${oCard["当前状态"] || ""}`;
+    if (DISTANT_LOC_RE.test(oLoc) || BUSY_OR_UNREACHABLE_RE.test(oBusy)) continue;
+    pool.push({ other, oCard, oLoc });
+  }
+  if (!pool.length) return null;
+
+  // Lane 1: Existing relation (location-independent)
+  for (const { other } of pool) {
+    const rel = findPairRelation(chatState, targetName, other);
+    if (rel && !rel.secretTo) {
+      return {
+        name: other,
+        lane: "relation",
+        reason: `已有关系[${rel.tag}]${rel.note ? `（${rel.note}）` : ""}`
+      };
+    }
+  }
+
+  // Lane 2: Shared focus / cross-mention / shared domain or active world trend
+  for (const { other, oCard } of pool) {
+    const oBlob = `${oCard["身份锚点"] || ""} ${oCard["心事"] || ""} ${oCard["藏起来的打算"] || ""} ${oCard["当前目标"] || ""}`;
+    if (tBlob.includes(other) || oBlob.includes(targetName)) {
+      return { name: other, lane: "focus", reason: "人设或心事中彼此牵涉" };
+    }
+    const sharedKw = DOMAIN_KEYWORDS.find((kw) => tBlob.includes(kw) && oBlob.includes(kw));
+    if (sharedKw) {
+      return { name: other, lane: "focus", reason: `共同关注「${sharedKw}」线索` };
+    }
+    if (activeTrendText) {
+      const tTrendHit = tLocAnchors.find((a) => activeTrendText.includes(a));
+      const oTrendHit = extractLocationAnchors(String(oCard["位置"] || "")).find((a) => activeTrendText.includes(a));
+      if (tTrendHit && oTrendHit) {
+        return { name: other, lane: "focus", reason: "同受当前世界近况波及" };
+      }
+    }
+  }
+
+  // Lane 3: Shared public open area (must NOT trap strangers in private homes)
+  if (PUBLIC_OPEN_AREA_RE.test(tLoc) && !PRIVATE_HOME_RE.test(tLoc)) {
+    for (const { other, oLoc } of pool) {
+      if (!PUBLIC_OPEN_AREA_RE.test(oLoc) || PRIVATE_HOME_RE.test(oLoc)) continue;
+      const oAnchors = extractLocationAnchors(oLoc);
+      const sharedLoc = tLocAnchors.find((a) => oAnchors.includes(a));
+      const tStale = Number(am?.npcActivityTrack?.[targetName]?.staleCount) || 0;
+      const oStale = Number(am?.npcActivityTrack?.[other]?.staleCount) || 0;
+      if (sharedLoc && (tStale >= 1 || oStale >= 1)) {
+        return { name: other, lane: "public_area", reason: `同在公共区「${sharedLoc}」` };
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Strictly READ-ONLY planner for the unified Off-Stage Arc Director, Single-Authority Scheduling & 3-Lane Co-Interactions.
+ */
+export function planDirectorDirectives(
+  chatState,
+  settings,
+  { inSceneNames = [], currentFloor = 0, prevStoryTime = "", storyTime = "", narrativeText = "" } = {}
+) {
+  const npcs = chatState?.npcs || {};
+  const world = chatState?.world || {};
+  const am = world.arcMeta || {};
+  const inSceneSet = new Set(inSceneNames || []);
+  const safeFloor = Number.isSafeInteger(Number(currentFloor)) ? Number(currentFloor) : 0;
+  const effectivePrevTime = prevStoryTime || chatState?.storyTime || "";
+  const effectiveTime = storyTime || effectivePrevTime;
+  const timeGapMin = estimateStoryTimeGapMinutes(effectivePrevTime, effectiveTime, narrativeText);
+  const friction = settings?.livingWorld?.worldFriction || "gentle";
+  const lwEnabled = settings?.livingWorld?.enabled !== false;
+  const arcIntensity = settings?.livingWorld?.arcIntensity || "normal";
+  const maxSlots = !lwEnabled || arcIntensity === "off" ? 0 : arcIntensity === "lively" ? 2 : 1;
+  const freq = settings?.livingWorld?.encounterFrequency || "normal";
+
+  // High-bond offstage NPCs who reached seek threshold take single-authority priority (avoid launching competing arcs)
+  const seekingPrioritySet = new Set();
+  if (lwEnabled && freq !== "off") {
+    for (const [name, card] of Object.entries(npcs)) {
+      if (!card || card.tracked === false || isDeceased(chatState, name) || inSceneSet.has(name)) continue;
+      if (!isHighBondNpc(card) || isBossAntagonist(card)) continue;
+      if (BUSY_OR_UNREACHABLE_RE.test(`${card["当前在做"] || ""}${card["当前状态"] || ""}`)) continue;
+      if (DISTANT_LOC_RE.test(String(card["位置"] || ""))) continue;
+      if (card.lastSeenFloor == null || safeFloor <= card.lastSeenFloor) continue;
+      const awayTurns = Math.floor((safeFloor - card.lastSeenFloor) / 2);
+      const wait = computeAffectionSeekTurns(name, card, freq);
+      if (awayTurns >= wait.seekTurns) {
+        seekingPrioritySet.add(name);
+      }
+    }
+  }
+
+  const lines = [];
+  const spotlightPersonaNpcs = [];
+  const activeArcHints = [];
+  const handledArcNpcs = new Set();
+
+  const allArcs = Array.isArray(world.arcs) ? world.arcs : [];
+  const activeArcs = allArcs.filter(
+    (a) => a && a.status === "active" && npcs[a.npc] && npcs[a.npc].tracked !== false && !isDeceased(chatState, a.npc)
+  );
+
+  // A. Track & pace active arcs
+  if (maxSlots > 0) {
+    for (const arc of activeArcs.slice(0, maxSlots)) {
+      handledArcNpcs.add(arc.npc);
+      if (arc.partner && npcs[arc.partner]) handledArcNpcs.add(arc.partner);
+      const card = npcs[arc.npc];
+      const rel = arc.partner ? findPairRelation(chatState, arc.npc, arc.partner) : null;
+      const partnerTag = arc.partner
+        ? `（牵涉搭档：${arc.partner}${rel ? `·关系[${rel.tag}]` : ""}）`
+        : "";
+
+      if (inSceneSet.has(arc.npc)) {
+        const msg = `- [支线交棒 id=${arc.id}] 角色「${arc.npc}」${partnerTag} 本轮已出场！若最新正文已顺势介入/推进其支线「${arc.title || arc.motif}」，请在顶层 "幕后支线" 返回 {"id":"${arc.id}","角色":"${arc.npc}","状态":"handover","余波":"一句话概括当前场内承接结果"}（若已彻底了结可返回 "状态":"done"）。`;
+        lines.push(msg);
+        activeArcHints.push({ id: arc.id, npc: arc.npc, step: arc.step, totalSteps: arc.totalSteps, handover: true });
+        continue;
+      }
+
+      const canAdvance = timeGapMin >= 30 || safeFloor - (Number(arc.lastStepFloor) || 0) >= 2;
+      const nextStep = canAdvance ? Math.min(arc.totalSteps, (Number(arc.step) || 1) + 1) : Number(arc.step) || 1;
+      const isClimaxOrEnd = nextStep >= arc.totalSteps || (arc.totalSteps === 4 && nextStep === 3);
+      const outcomeTone = arc.outcomeTone || rollArcOutcomeTone(arc.id, nextStep, arc.npc, card, friction);
+
+      const paceGuide = canAdvance
+        ? `可推进至第 ${nextStep}/${arc.totalSteps} 拍`
+        : `剧情仅过片刻，请留在第 ${nextStep}/${arc.totalSteps} 拍做同场景细节展开，勿强行跨城/跳时段`;
+      const toneGuide =
+        canAdvance && isClimaxOrEnd
+          ? `；结果基调暗骰=「${outcomeTone}」（须将实质后果写入 近期关键事件 / 衣物/随身物 / 伤势/体力 / 传闻${arc.partner ? `，并与「${arc.partner}」记入 幕后交集` : ""}；${nextStep >= arc.totalSteps ? '本拍收束完结并返回 "状态":"done"' : "本拍演高潮转折"}）`
+          : "";
+
+      lines.push(
+        `- [推进支线 id=${arc.id}] 角色「${arc.npc}」${partnerTag} | 母题「${arc.motif}」| 标题「${arc.title || "待命名"}」| 上拍：${arc.lastBeatSummary || "刚起势"}。指令：严格贴合该角色「身份锚点/人设参考/世界书」${paceGuide}${toneGuide}。`
+      );
+      activeArcHints.push({ id: arc.id, npc: arc.npc, step: nextStep, totalSteps: arc.totalSteps, outcomeTone });
+    }
+  }
+
+  // B. Launch at most 1 new arc when slots & rest window allow (skips seekingPrioritySet for single command authority)
+  let newArcProposal = null;
+  const nextArcFloor = Number.isSafeInteger(Number(am.nextArcFloor)) ? Number(am.nextArcFloor) : -1;
+  if (maxSlots > 0 && activeArcs.length < maxSlots && (nextArcFloor < 0 || safeFloor >= nextArcFloor)) {
+    const scoredCandidates = [];
+    for (const [name, card] of Object.entries(npcs)) {
+      if (
+        !card ||
+        card.tracked === false ||
+        isDeceased(chatState, name) ||
+        inSceneSet.has(name) ||
+        handledArcNpcs.has(name) ||
+        seekingPrioritySet.has(name)
+      ) {
+        continue;
+      }
+      const loc = String(card["位置"] || "");
+      const busy = `${card["当前在做"] || ""}${card["当前状态"] || ""}`;
+      if ((DISTANT_LOC_RE.test(loc) || BUSY_OR_UNREACHABLE_RE.test(busy)) && !isBossAntagonist(card)) continue;
+
+      const awayTurns =
+        card.lastSeenFloor != null && safeFloor > card.lastSeenFloor
+          ? Math.min(12, Math.floor((safeFloor - card.lastSeenFloor) / 2) * 2)
+          : 4;
+      const stale = Number(am.npcActivityTrack?.[name]?.staleCount) || 0;
+      const neverHadArc = !(am.npcRecentTitles?.[name]?.length > 0) ? 4 : 0;
+      const hasCue =
+        Boolean(String(card["藏起来的打算"] || "").trim()) ||
+        Boolean(String(card["心事"] || "").trim()) ||
+        (Array.isArray(card["未完成事项"]) && card["未完成事项"].some((x) => x && x["状态"] === "进行中"))
+          ? 4
+          : 0;
+      const jitter = (parseInt(fastHash(`${safeFloor}|${name}|arc_pick`), 36) || 0) % 5;
+      scoredCandidates.push({ name, card, score: awayTurns + stale * 5 + neverHadArc + hasCue + jitter });
+    }
+
+    scoredCandidates.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
+    const picked = scoredCandidates[0];
+    if (picked) {
+      const { name, card } = picked;
+      const stance = resolveNpcStance(card);
+      const temper = classifyBondTemperament(card);
+      const lengthPool =
+        stance === "敌对" || stance === "戒备" || isBossAntagonist(card) || temper === "restrained"
+          ? [{ v: 3, w: 50 }, { v: 4, w: 50 }]
+          : temper === "clingy"
+            ? [{ v: 2, w: 60 }, { v: 3, w: 40 }]
+            : [{ v: 3, w: 55 }, { v: 2, w: 25 }, { v: 4, w: 20 }];
+      const totalSteps = pickWeightedItem(lengthPool, `${safeFloor}|${name}|len`)?.v || 3;
+
+      let motif = "";
+      let seedText = "";
+      let linkedPartner = "";
+      const recentIx = (Array.isArray(world.interactions) ? world.interactions : [])
+        .slice(0, 6)
+        .find(
+          (it) =>
+            it &&
+            Array.isArray(it.npcs) &&
+            it.npcs.includes(name) &&
+            /^(争执|暗算|撞破|交易|求助)$/.test(String(it.kind || "")) &&
+            !(it.visibility === "oneway" && Array.isArray(it.awareNpcs) && !it.awareNpcs.includes(name)) &&
+            (!(Array.isArray(it.surfacedBy) && it.surfacedBy.includes(name)) || it === world.interactions[0])
+        );
+      if (recentIx) {
+        const peer = recentIx.npcs.find((x) => x && x !== name && npcs[x] && !isDeceased(chatState, x));
+        motif = "交集余波";
+        seedText = `延续近期与「${peer || "相关人"}」的[${recentIx.kind}]（${recentIx.summary}${recentIx.fallout ? `；余波：${recentIx.fallout}` : ""}）`;
+        if (peer && !inSceneSet.has(peer) && !handledArcNpcs.has(peer)) linkedPartner = peer;
+      } else {
+        const plan = String(card["藏起来的打算"] || "").trim();
+        const promise = (Array.isArray(card["未完成事项"]) ? card["未完成事项"] : []).find(
+          (x) => x && x["状态"] === "进行中" && x["内容"]
+        );
+        const mind = String(card["心事"] || "").trim();
+        const trend = (Array.isArray(world.trends) ? world.trends : []).find((t) => t && t.status === "active");
+        if (plan) {
+          motif = "既有线索";
+          seedText = `将其「藏起来的打算」(${plan}) 推进成一场具体行动`;
+        } else if (promise) {
+          motif = "既有线索";
+          seedText = `围绕未完成事项「${promise["内容"]}」起波折`;
+        } else if (mind) {
+          motif = "既有线索";
+          seedText = `因心事「${mind}」按捺不住而付诸行动`;
+        } else if (trend) {
+          motif = "外部突压";
+          seedText = `受当前世界近况「${trend.content}」波及`;
+        } else {
+          const fullPool = ARC_MOTIFS_BY_STANCE[stance] || ARC_MOTIFS_BY_STANCE["中立"];
+          const recentSet = new Set((am.recentMotifs || []).slice(-3));
+          const filtered = fullPool.filter((m) => !recentSet.has(m.motif));
+          const pool = filtered.length ? filtered : fullPool;
+          const drawn = pickWeightedItem(pool, `${safeFloor}|${name}|motif`);
+          motif = drawn?.motif || "秘密/危机";
+          seedText = `按母题「${motif}」结合该角色人设与世界书背景现生一场属于本世界观的大事件`;
+        }
+      }
+
+      const partnerExclude = new Set([...inSceneSet, ...handledArcNpcs, name]);
+      const partnerMatch = linkedPartner
+        ? { name: linkedPartner, lane: "relation", reason: "延续既有交集" }
+        : resolvePartnerCandidate(chatState, name, partnerExclude);
+      const partner = partnerMatch?.name || "";
+      const proposedId = `arc_${safeFloor}_${fastHash(`${safeFloor}|${name}|${motif}`).slice(0, 4)}`;
+      const pastTitles = Array.isArray(am.npcRecentTitles?.[name]) ? am.npcRecentTitles[name] : [];
+
+      spotlightPersonaNpcs.push(name);
+      if (partner) spotlightPersonaNpcs.push(partner);
+
+      const partnerHint = partner
+        ? `；搭档/对手候选「${partner}」（${partnerMatch.reason}，若顺理成章请拉入同演，并在 幕后交集 记录）`
+        : "";
+      const pastHint = pastTitles.length ? `；严禁重复该角色过往已演桥段（${pastTitles.join(" / ")}）` : "";
+      lines.push(
+        `- [新开支线 id=${proposedId} 共${totalSteps}拍 第1拍] 为「${name}」开启个人大事（严守人设底线防OOC）：线索/方向=「${seedText}」${partnerHint}${pastHint}。请在顶层 "幕后支线" 返回 {"id":"${proposedId}","角色":"${name}"${partner ? `,"搭档":"${partner}"` : ""},"标题":"...","母题":"${motif}","总拍数":${totalSteps},"第几拍":1,"状态":"active","地点":"当前地点","当前进展":"第1拍起势简述"}。`
+      );
+      newArcProposal = { id: proposedId, npc: name, partner, motif, totalSteps, seedText };
+      handledArcNpcs.add(name);
+      if (partner) handledArcNpcs.add(partner);
+    }
+  }
+
+  // C. Anti-stagnation ONLY for stalled non-spotlight off-stage NPCs (no spam on active ones)
+  let stagnationCount = 0;
+  const offstagePool = [];
+  for (const [name, card] of Object.entries(npcs)) {
+    if (!card || card.tracked === false || isDeceased(chatState, name) || inSceneSet.has(name)) continue;
+    offstagePool.push({ name, card });
+    if (handledArcNpcs.has(name) || seekingPrioritySet.has(name) || stagnationCount >= 4) continue;
+
+    const track = am.npcActivityTrack?.[name];
+    const staleCount = Number(track?.staleCount) || 0;
+    const locStaleCount = Number(track?.locStaleCount) || 0;
+    const immobile =
+      isBossAntagonist(card) ||
+      DISTANT_LOC_RE.test(String(card["位置"] || "")) ||
+      BUSY_OR_UNREACHABLE_RE.test(`${card["当前在做"] || ""}${card["当前状态"] || ""}`);
+    const needsStagnationNudge =
+      staleCount >= 2 || (timeGapMin >= 45 && staleCount >= 1) || (!immobile && locStaleCount >= 3);
+    const nextPlan = String(card["接下来想做"] || "").trim();
+
+    if (needsStagnationNudge) {
+      const recentList = (track?.recent || []).slice(-2).join(" / ") || String(card["当前在做"] || "");
+      const paceRule =
+        timeGapMin < 30 && staleCount < 3
+          ? `仅过片刻：保留原地点勿瞬移，写出下一具体动作细节，禁近义词复述「${recentList}」`
+          : `已历一定时间/原地停滞：须将旧事结项或转折，禁复述「${recentList}」${!immobile && locStaleCount >= 3 ? "；按身份锚点自然移动去新地点" : ""}`;
+      const planTail = nextPlan ? `；另参照其「接下来想做」(${nextPlan})：条件已满足则落地执行，未满足则做前置准备` : "";
+      lines.push(`- [防停滞] 「${name}」：${paceRule}${planTail}。`);
+      stagnationCount++;
+    }
+  }
+
+  // D. Optional 1-pair 3-Lane NPC co-interaction nudge (when no active/proposed arc partner)
+  const hasArcPartner = Boolean(newArcProposal?.partner) || activeArcs.some((a) => Boolean(a.partner));
+  if (
+    lwEnabled &&
+    settings?.livingWorld?.npcInteractionsEnabled !== false &&
+    !hasArcPartner &&
+    offstagePool.length >= 2
+  ) {
+    const recentIxPairs = new Set(
+      (Array.isArray(world.interactions) ? world.interactions : [])
+        .slice(0, 2)
+        .map((it) => [...(it?.npcs || [])].sort().join("|"))
+    );
+    let nudged = null;
+
+    // Lane 1: Relation-driven (location-independent)
+    for (let i = 0; i < offstagePool.length && !nudged; i++) {
+      for (let j = i + 1; j < offstagePool.length && !nudged; j++) {
+        const A = offstagePool[i];
+        const B = offstagePool[j];
+        if (handledArcNpcs.has(A.name) || handledArcNpcs.has(B.name)) continue;
+        const sig = [A.name, B.name].sort().join("|");
+        if (recentIxPairs.has(sig)) continue;
+        const rel = findPairRelation(chatState, A.name, B.name);
+        if (!rel) continue;
+        const staleA = Number(am.npcActivityTrack?.[A.name]?.staleCount) || 0;
+        const staleB = Number(am.npcActivityTrack?.[B.name]?.staleCount) || 0;
+        if (staleA < 1 && staleB < 1) continue;
+        nudged = {
+          a: A.name,
+          b: B.name,
+          reason: `已有关系[${rel.tag}]（可远程传信、登门试探或暗中行动，不限同地）`
+        };
+      }
+    }
+
+    // Lane 2: Shared focus / cross-mention
+    if (!nudged) {
+      for (let i = 0; i < offstagePool.length && !nudged; i++) {
+        for (let j = i + 1; j < offstagePool.length && !nudged; j++) {
+          const A = offstagePool[i];
+          const B = offstagePool[j];
+          if (handledArcNpcs.has(A.name) || handledArcNpcs.has(B.name)) continue;
+          const sig = [A.name, B.name].sort().join("|");
+          if (recentIxPairs.has(sig)) continue;
+          const blobA = `${A.card["身份锚点"] || ""} ${A.card["心事"] || ""} ${A.card["当前目标"] || ""}`;
+          const blobB = `${B.card["身份锚点"] || ""} ${B.card["心事"] || ""} ${B.card["当前目标"] || ""}`;
+          const sharedKw = DOMAIN_KEYWORDS.find((kw) => blobA.includes(kw) && blobB.includes(kw));
+          if (blobA.includes(B.name) || blobB.includes(A.name) || sharedKw) {
+            nudged = {
+              a: A.name,
+              b: B.name,
+              reason: sharedKw ? `共同涉及「${sharedKw}」` : "人设彼此牵涉"
+            };
+          }
+        }
+      }
+    }
+
+    // Lane 3: Shared public open area (strictly excludes private homes, requires both stale >= 2)
+    if (!nudged) {
+      for (let i = 0; i < offstagePool.length && !nudged; i++) {
+        for (let j = i + 1; j < offstagePool.length && !nudged; j++) {
+          const A = offstagePool[i];
+          const B = offstagePool[j];
+          if (handledArcNpcs.has(A.name) || handledArcNpcs.has(B.name)) continue;
+          const sig = [A.name, B.name].sort().join("|");
+          if (recentIxPairs.has(sig)) continue;
+          const locA = String(A.card["位置"] || "");
+          const locB = String(B.card["位置"] || "");
+          if (
+            !PUBLIC_OPEN_AREA_RE.test(locA) ||
+            !PUBLIC_OPEN_AREA_RE.test(locB) ||
+            PRIVATE_HOME_RE.test(locA) ||
+            PRIVATE_HOME_RE.test(locB)
+          ) {
+            continue;
+          }
+          const staleA = Number(am.npcActivityTrack?.[A.name]?.staleCount) || 0;
+          const staleB = Number(am.npcActivityTrack?.[B.name]?.staleCount) || 0;
+          if (staleA < 2 || staleB < 2) continue;
+          const ancA = extractLocationAnchors(locA);
+          const ancB = extractLocationAnchors(locB);
+          const sharedLoc = ancA.find((a) => ancB.includes(a));
+          if (sharedLoc) {
+            nudged = {
+              a: A.name,
+              b: B.name,
+              reason: `同在公共区「${sharedLoc}」（须发生具体实事如交易/冲突/打听，禁写“擦肩看了一眼”）`
+            };
+          }
+        }
+      }
+    }
+
+    if (nudged) {
+      lines.push(
+        `- [可选双人撮合] 「${nudged.a}」与「${nudged.b}」：${nudged.reason}，若契合人设可顺势记一笔「幕后交集」（单向偷听/盯梢请标 "单向":true），不强求。`
+      );
+    }
+  }
+
+  return {
+    promptBlock: lines.length ? `【活世界导演调度（仅作幕后推演指令，严守防全知）】\n${lines.join("\n")}` : "",
+    spotlightPersonaNpcs: Array.from(new Set(spotlightPersonaNpcs)),
+    arcNpcs: Array.from(handledArcNpcs),
+    activeArcHints,
+    newArcProposal
+  };
+}
+
+/**
+ * Commit parsed "幕后支线" updates, auto-handover on scene entry, and route outcomes into world/interactions/queue.
+ */
+export function applyArcUpdatesAndEffects(
+  chatState,
+  parsedArcs = [],
+  { inSceneNames = [], floorId = 0, storyTime = "", settings = null, directorPlan = null, addedInteractionIds = [] } = {}
+) {
+  const am = ensureArcMeta(chatState);
+  const npcs = chatState.npcs || {};
+  const inSceneSet = new Set(inSceneNames || []);
+  const safeFloor = Number.isSafeInteger(Number(floorId)) ? Number(floorId) : 0;
+  const curTime = String(storyTime || chatState.storyTime || "").trim();
+  const friction = settings?.livingWorld?.worldFriction || "gentle";
+  const arcIntensity = settings?.livingWorld?.arcIntensity || "normal";
+
+  const resolveName = (rawName) => {
+    const t = String(rawName || "").trim();
+    if (!t) return "";
+    if (npcs[t]) return t;
+    for (const [formal, c] of Object.entries(npcs)) {
+      if (Array.isArray(c?.aliases) && c.aliases.includes(t)) return formal;
+    }
+    return "";
+  };
+
+  const addedIxSet = new Set(Array.isArray(addedInteractionIds) ? addedInteractionIds : []);
+  const addedIxPairs = new Set(
+    (chatState.world.interactions || [])
+      .filter((it) => it && addedIxSet.has(it.id) && Array.isArray(it.npcs))
+      .map((it) => [...it.npcs].sort().join("|"))
+  );
+
+  const rawList = Array.isArray(parsedArcs) ? parsedArcs : [];
+  for (const raw of rawList) {
+    if (!raw || typeof raw !== "object") continue;
+    const rawId = String(raw.id || "").trim();
+    let existing = rawId ? chatState.world.arcs.find((a) => a && a.id === rawId) : null;
+    const npc = resolveName(raw["角色"] || raw.npc || existing?.npc || "");
+    if (!npc || npcs[npc]?.tracked === false || isDeceased(chatState, npc)) continue;
+    if (!existing) {
+      existing = chatState.world.arcs.find((a) => a && a.npc === npc && a.status === "active");
+    }
+
+    const prop = directorPlan?.newArcProposal?.npc === npc ? directorPlan.newArcProposal : null;
+    const partnerRaw = raw["搭档"] || raw["对手"] || raw.partner || existing?.partner || prop?.partner || "";
+    const partner = resolveName(partnerRaw);
+    const totalSteps = Math.max(
+      2,
+      Math.min(4, Math.round(Number(existing?.totalSteps || raw["总拍数"] || raw.totalSteps || prop?.totalSteps) || 3))
+    );
+    const step = Math.max(
+      1,
+      Math.min(totalSteps, Math.round(Number(raw["第几拍"] || raw.step) || (existing ? existing.step + 1 : 1)))
+    );
+
+    const statusStr = String(raw["状态"] || raw.status || "").trim().toLowerCase();
+    let nextStatus = "active";
+    if (/^(done|完成|已完结|完结|结束)$/.test(statusStr)) nextStatus = "done";
+    else if (/^(handover|已交棒|交棒|入场)$/.test(statusStr)) nextStatus = "handover";
+    else if (step >= totalSteps && String(raw["余波"] || raw.fallout || "").trim()) nextStatus = "done";
+
+    const id = existing?.id || rawId || prop?.id || `arc_${safeFloor}_${fastHash(`${safeFloor}|${npc}`).slice(0, 4)}`;
+    const prevStatus = existing?.status || "";
+    const outcomeTone =
+      existing?.outcomeTone ||
+      String(raw["结果基调"] || raw.outcomeTone || "").trim() ||
+      (step >= totalSteps || (totalSteps === 4 && step === 3)
+        ? rollArcOutcomeTone(id, step, npc, npcs[npc], friction)
+        : "");
+
+    const title = String(raw["标题"] || raw.title || existing?.title || "").trim();
+    const motif = String(raw["母题"] || raw.motif || existing?.motif || prop?.motif || "既有线索").trim();
+    const lastBeatSummary = String(
+      raw["当前进展"] || raw["进展"] || raw.lastBeatSummary || raw.summary || existing?.lastBeatSummary || ""
+    ).trim();
+    const fallout = String(raw["余波"] || raw.fallout || existing?.fallout || "").trim();
+    const location = String(raw["地点"] || raw.location || npcs[npc]?.["位置"] || existing?.location || "").trim();
+
+    const record = existing || {
+      id,
+      npc,
+      partner: "",
+      title: "",
+      motif,
+      status: "active",
+      step: 1,
+      totalSteps,
+      outcomeTone: "",
+      lastBeatSummary: "",
+      fallout: "",
+      location: "",
+      surfacedOnStage: false,
+      startedFloor: safeFloor,
+      lastStepFloor: safeFloor,
+      lastStoryTime: curTime
+    };
+
+    record.npc = npc;
+    record.partner = partner && partner !== npc && !isDeceased(chatState, partner) ? partner : record.partner || "";
+    if (title) record.title = title;
+    if (motif) record.motif = motif;
+    record.status = nextStatus;
+    record.step = step;
+    record.totalSteps = totalSteps;
+    if (outcomeTone) record.outcomeTone = outcomeTone;
+    if (lastBeatSummary) record.lastBeatSummary = lastBeatSummary;
+    if (fallout) record.fallout = fallout;
+    if (location) record.location = location;
+    record.lastStepFloor = safeFloor;
+    if (curTime) record.lastStoryTime = curTime;
+
+    if (!existing) {
+      chatState.world.arcs.unshift(record);
+    }
+
+    if ((nextStatus === "done" || nextStatus === "handover") && prevStatus !== "done" && prevStatus !== "handover") {
+      record.surfacedOnStage = nextStatus === "handover" || inSceneSet.has(npc);
+
+      const memTitle = record.title || record.lastBeatSummary.slice(0, 18);
+      if (memTitle) {
+        const list = Array.isArray(am.npcRecentTitles[npc]) ? [...am.npcRecentTitles[npc]] : [];
+        if (!list.includes(memTitle)) list.push(memTitle);
+        am.npcRecentTitles[npc] = list.slice(-3);
+      }
+      if (record.motif && record.motif !== "既有线索" && record.motif !== "交集余波") {
+        am.recentMotifs = [...am.recentMotifs.filter((m) => m !== record.motif), record.motif].slice(-6);
+      }
+
+      const [minR, maxR] = arcIntensity === "lively" ? [2, 4] : [4, 8];
+      const spanR = maxR - minR + 1;
+      const rHash = parseInt(fastHash(`${record.id}|${safeFloor}|rest`), 36) || 0;
+      am.nextArcFloor = safeFloor + minR + (Math.abs(rHash) % spanR);
+
+      if (nextStatus === "done") {
+        const pubImpact = String(raw["公开影响"] || raw.publicImpact || "").trim();
+        if (pubImpact && settings?.livingWorld?.worldTrendsEnabled !== false) {
+          upsertWorldTrend(chatState, {
+            location: record.location || "全域",
+            content: pubImpact,
+            scope: "公开",
+            storyTime: curTime
+          });
+        }
+        if (record.partner && settings?.livingWorld?.npcInteractionsEnabled !== false) {
+          const pairSig = [npc, record.partner].sort().join("|");
+          if (!addedIxPairs.has(pairSig) && (record.fallout || record.lastBeatSummary)) {
+            const ix = upsertNpcInteraction(chatState, {
+              kind: record.motif === "争夺/竞逐" ? "争执" : "互动",
+              npcs: [npc, record.partner],
+              location: record.location,
+              summary: `围绕「${record.title || record.motif}」：${record.lastBeatSummary}`,
+              fallout: record.fallout,
+              storyTime: curTime
+            });
+            if (ix) addedIxPairs.add(pairSig);
+          }
+        }
+        const stance = resolveNpcStance(npcs[npc]);
+        if (
+          (record.outcomeTone === "受挫吃瘪" || raw["求助主角"] === true) &&
+          (stance === "亲密" || stance === "友善") &&
+          !inSceneSet.has(npc)
+        ) {
+          const qAction = `支线受挫想找主角商量：${record.title || record.lastBeatSummary || record.motif}`;
+          if (!chatState.world.queue.some((q) => q && q.npc === npc && q.status === "pending")) {
+            chatState.world.queue.push({
+              id: `q_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+              npc,
+              action: qAction,
+              status: "pending",
+              createdAt: Date.now()
+            });
+            if (chatState.world.queue.length > MAX_QUEUE) {
+              chatState.world.queue = chatState.world.queue.slice(-MAX_QUEUE);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Auto-handover any active arc whose owner is now on stage
+  for (const arc of chatState.world.arcs) {
+    if (arc && arc.status === "active" && inSceneSet.has(arc.npc)) {
+      arc.status = "handover";
+      arc.surfacedOnStage = true;
+      arc.lastStepFloor = safeFloor;
+    }
+  }
+
+  const activeList = chatState.world.arcs.filter((a) => a && a.status === "active");
+  const finishedList = chatState.world.arcs.filter((a) => a && a.status !== "active");
+  chatState.world.arcs = [...activeList, ...finishedList].slice(0, MAX_ARCS);
+  return chatState.world.arcs;
+}
+
 /**
  * Build a strictly isolated packet for a single NPC (only their own card + their own known facts!).
  * Off-stage NPCs NEVER receive latest story text involving the player.
@@ -1620,7 +2600,7 @@ export function buildStagePromptInjection(chatState, settings, context = {}) {
     }
   }
 
-  // 2.5 One-shot Depth=1 aftermath ripple hook for unsurfaced off-stage interactions of in-scene NPCs
+  // 2.5 One-shot Depth=1 aftermath ripple hook for unsurfaced off-stage interactions of in-scene NPCs (respects one-way stealth)
   const interactionRippleLines = [];
   if (!isContinue && settings.livingWorld?.npcInteractionsEnabled !== false && inScene.length) {
     const interactions = Array.isArray(chatState.world?.interactions) ? chatState.world.interactions : [];
@@ -1632,15 +2612,107 @@ export function buildStagePromptInjection(chatState, settings, context = {}) {
           it &&
           Array.isArray(it.npcs) &&
           it.npcs.includes(name) &&
+          !(it.visibility === "oneway" && Array.isArray(it.awareNpcs) && it.awareNpcs.length && !it.awareNpcs.includes(name)) &&
           !(Array.isArray(it.surfacedBy) && it.surfacedBy.includes(name)) &&
           it.summary
       );
       if (!ix) continue;
       const others = ix.npcs.filter((x) => x !== name);
+      const stealthTag = ix.visibility === "oneway" ? "·仅该角色单向暗中知情，对方毫不知情" : "";
       interactionRippleLines.push(
-        `- ${name}（近期与${others.join("、")}发生[${ix.kind || "互动"}]${ix.location ? `@${ix.location}` : ""}）：${ix.summary}${ix.fallout ? `；留下余波：${ix.fallout}` : ""}`
+        `- ${name}（近期与${others.join("、")}发生[${ix.kind || "互动"}${stealthTag}]${ix.location ? `@${ix.location}` : ""}）：${ix.summary}${ix.fallout ? `；留下余波：${ix.fallout}` : ""}`
       );
       if (interactionRippleLines.length >= 2) break;
+    }
+  }
+
+  // 2.6 Off-stage Arc Handover & Concluded Arc One-Shot Ripple (0 extra requests, capped)
+  const arcHandoverLines = [];
+  const arcRippleLines = [];
+  if (!isContinue && settings.livingWorld?.arcIntensity !== "off") {
+    const arcs = Array.isArray(chatState.world?.arcs) ? chatState.world.arcs : [];
+    for (const arc of arcs) {
+      if (!arc || !arc.npc || !chatState.npcs?.[arc.npc] || isDeceased(chatState, arc.npc)) continue;
+      if (arc.status === "active") {
+        const arcAncs = extractLocationAnchors(String(arc.location || ""));
+        const playerVisitingLoc =
+          Boolean(latestUserText) &&
+          Boolean(arcAncs.some((anc) => anc && latestUserText.includes(anc)));
+        if ((inScene.includes(arc.npc) || playerVisitingLoc) && arcHandoverLines.length < 1) {
+          const pTag = arc.partner ? `（牵涉${arc.partner}）` : "";
+          arcHandoverLines.push(
+            `- ${arc.npc}${pTag} 正在进行的「${arc.title || arc.motif}」（第${arc.step}/${arc.totalSteps}拍${arc.location ? ` @${arc.location}` : ""}）：${arc.lastBeatSummary || "风波正酣"}。请顺当前剧情自然交棒，允许主角直接介入、碰撞或旁观余波（严禁机械旁白剧透）。`
+          );
+        }
+      } else if (
+        arc.status === "done" &&
+        !arc.surfacedOnStage &&
+        inScene.includes(arc.npc) &&
+        (arc.fallout || arc.lastBeatSummary) &&
+        arcRippleLines.length < 2
+      ) {
+        const pTag = arc.partner ? `（涉及${arc.partner}）` : "";
+        arcRippleLines.push(
+          `- ${arc.npc}${pTag} 刚经历「${arc.title || arc.motif}」：${arc.fallout || arc.lastBeatSummary}`
+        );
+      }
+    }
+  }
+
+  // Throttle combined ripple lines to <= 2 (prioritize arc ripples, then interaction ripples)
+  const remainIxCap = Math.max(0, 2 - arcRippleLines.length);
+  if (interactionRippleLines.length > remainIxCap) {
+    interactionRippleLines.length = remainIxCap;
+  }
+
+  // 2.7 In-Scene & Third-Party Relation Undercurrents (max 2, enforces one-way secret boundaries)
+  const relationLines = [];
+  const relations = Array.isArray(chatState.world?.relations) ? chatState.world.relations : [];
+  if (!isContinue && inScene.length && relations.length) {
+    const TENSION_REL_RE = /^(结怨|戒备|情敌|掌握把柄|暗中掌握\/盯梢|人情|盟友|上下级)$/;
+    const seenPair = new Set();
+    // Both in scene
+    for (let i = 0; i < inScene.length && relationLines.length < 2; i++) {
+      for (let j = i + 1; j < inScene.length && relationLines.length < 2; j++) {
+        const a = inScene[i];
+        const b = inScene[j];
+        const rel = findPairRelation(chatState, a, b);
+        if (!rel || !TENSION_REL_RE.test(rel.tag || "")) continue;
+        const sig = [a, b].sort().join("|");
+        seenPair.add(sig);
+        const secretNote = rel.secretTo
+          ? `（仅「${rel.secretTo}」单向知情，另一方毫不知情，严禁让不知情方提前警觉！）`
+          : "";
+        relationLines.push(
+          `- ${a} × ${b} [${rel.tag}]：${rel.note || "彼此有暗流"}${secretNote}（同场互动按此关系张力演出，严禁无缘无故亲如一家）。`
+        );
+      }
+    }
+    // Third-party mention (A in scene, B off-stage mentioned in prose/user text)
+    if (relationLines.length < 2) {
+      const focusMentionBlob = [extractNarrativeForPresence(recentReply).slice(-450), latestUserText]
+        .filter(Boolean)
+        .join("\n");
+      if (focusMentionBlob) {
+        const inSceneSet = new Set(inScene);
+        for (const [bName, bCard] of Object.entries(chatState.npcs || {})) {
+          if (relationLines.length >= 2) break;
+          if (!bCard || inSceneSet.has(bName) || isDeceased(chatState, bName)) continue;
+          if (!textMentionsNpc(focusMentionBlob, bName, bCard.aliases)) continue;
+          for (const aName of inScene) {
+            if (relationLines.length >= 2) break;
+            const sig = [aName, bName].sort().join("|");
+            if (seenPair.has(sig)) continue;
+            const rel = findPairRelation(chatState, aName, bName);
+            if (!rel || !TENSION_REL_RE.test(rel.tag || "")) continue;
+            if (rel.secretTo && rel.secretTo !== aName) continue;
+            seenPair.add(sig);
+            relationLines.push(
+              `- 对话提及「${bName}」，而「${aName}」对其存有[${rel.tag}${rel.note ? `：${rel.note}` : ""}]，神色与措辞自然带出该态度。`
+            );
+          }
+        }
+      }
     }
   }
 
@@ -1662,6 +2734,9 @@ export function buildStagePromptInjection(chatState, settings, context = {}) {
     !stanceLockLines.length &&
     !secretLines.length &&
     !interactionRippleLines.length &&
+    !arcHandoverLines.length &&
+    !arcRippleLines.length &&
+    !relationLines.length &&
     !encounter
   ) {
     return "";
@@ -1685,6 +2760,12 @@ export function buildStagePromptInjection(chatState, settings, context = {}) {
     );
   }
 
+  if (relationLines.length) {
+    blocks.push(
+      "【在场人物关系暗流与第三方反应】\n" + relationLines.join("\n")
+    );
+  }
+
   if (secretLines.length) {
     blocks.push(
       "【在场 NPC 暗中意图（演员暗剧本·分步演出勿自爆）】\n" +
@@ -1698,6 +2779,21 @@ export function buildStagePromptInjection(chatState, settings, context = {}) {
       "【在场 NPC 近期场外互动余波（只露痕迹勿机械报幕）】\n" +
         "（以下为主角不在场时已发生的实事：严禁角色莫名其妙主动复述经过，请自然体现在随身物件变化、伤痕疲态、神色微妙或提及对方时的态度反差中，待主角留意或追问再顺势揭开。）\n" +
         interactionRippleLines.join("\n")
+    );
+  }
+
+  if (arcHandoverLines.length) {
+    blocks.push(
+      "【幕后支线撞入现场（自然交棒主剧情）】\n" +
+        arcHandoverLines.join("\n")
+    );
+  }
+
+  if (arcRippleLines.length) {
+    blocks.push(
+      "【在场 NPC 近期幕后大事件余波（只露痕迹勿机械报幕）】\n" +
+        "（严禁见面就背日志汇报经过！请自然体现在神态、伤痕/随身物或语气反差中；若对话有自然切口，角色可借机试探、求助、打听门路或谈条件，主角不接茬则不强行展开。）\n" +
+        arcRippleLines.join("\n")
     );
   }
 

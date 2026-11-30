@@ -153,6 +153,45 @@ export function createHostAdapter(overrides = {}) {
         }
       } catch {}
       return { name: name.trim(), description: description.trim() };
+    },
+
+    getCharacterCardInfo() {
+      const st = getST();
+      const th = getTH();
+      let name = "";
+      let description = "";
+      let personality = "";
+      let scenario = "";
+      try {
+        if (!st?.groupId && Array.isArray(st?.characters) && st.characterId != null) {
+          const ch = st.characters[st.characterId];
+          const data = ch?.data && typeof ch.data === "object" ? ch.data : ch;
+          if (data) {
+            name = String(ch?.name || data.name || st?.name2 || "");
+            description = String(data.description || ch?.description || "");
+            personality = String(data.personality || ch?.personality || "");
+            scenario = String(data.scenario || ch?.scenario || "");
+          }
+        }
+      } catch {}
+      try {
+        if (!description && !scenario && typeof th?.getCharData === "function") {
+          const chData = th.getCharData();
+          if (chData && typeof chData === "object") {
+            const inner = chData.data && typeof chData.data === "object" ? chData.data : chData;
+            name = name || String(chData.name || inner.name || "");
+            description = description || String(inner.description || "");
+            personality = personality || String(inner.personality || "");
+            scenario = scenario || String(inner.scenario || "");
+          }
+        }
+      } catch {}
+      return {
+        name: name.trim(),
+        description: description.trim(),
+        personality: personality.trim(),
+        scenario: scenario.trim()
+      };
     }
   };
 

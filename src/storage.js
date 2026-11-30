@@ -1,6 +1,8 @@
 import {
   KEYS,
+  MAX_ARCS,
   MAX_FLOOR_SNAPSHOTS,
+  MAX_RELATIONS,
   NPC_STANCES,
   WB_PRESETS,
   createBlankNpcCard,
@@ -49,6 +51,8 @@ function mergeSettings(raw) {
     lwRaw.encounterFrequency === "high"
       ? lwRaw.encounterFrequency
       : "normal";
+  const validArcIntensity =
+    lwRaw.arcIntensity === "off" || lwRaw.arcIntensity === "lively" ? lwRaw.arcIntensity : "normal";
   const rawDepth = Number(lwRaw.stageInjectDepth);
   const stageInjectDepth = Number.isFinite(rawDepth) ? Math.max(0, Math.min(5, Math.round(rawDepth))) : 1;
   const stageInjectRole = lwRaw.stageInjectRole === "user" ? "user" : "system";
@@ -90,6 +94,7 @@ function mergeSettings(raw) {
       stageInjectDepth,
       stageInjectRole,
       npcInteractionsEnabled: lwRaw.npcInteractionsEnabled !== false,
+      arcIntensity: validArcIntensity,
       encounterFrequency: validFreq,
       worldFriction: validFriction
     },
@@ -318,9 +323,33 @@ export function normalizeChatState(raw) {
               surfacedBy: Array.isArray(it.surfacedBy)
                 ? Array.from(new Set(it.surfacedBy.map((n) => String(n || "").trim()).filter(Boolean)))
                 : [],
+              visibility: it.visibility === "oneway" ? "oneway" : "mutual",
+              awareNpcs: Array.isArray(it.awareNpcs)
+                ? Array.from(new Set(it.awareNpcs.map((n) => String(n || "").trim()).filter(Boolean)))
+                : [],
               storyTime: String(it.storyTime || "").trim(),
               createdAt: Number(it.createdAt) || Date.now()
             }))
+        : [],
+      relations: Array.isArray(w.relations)
+        ? w.relations
+            .filter((r) => r && typeof r === "object" && Array.isArray(r.npcs) && r.npcs.length >= 2)
+            .slice(0, MAX_RELATIONS)
+            .map((r) => {
+              const pair = Array.from(new Set(r.npcs.map((n) => String(n || "").trim()).filter(Boolean))).slice(0, 2);
+              return pair.length >= 2
+                ? {
+                    id: String(r.id || `rel_${Date.now().toString(36)}`),
+                    npcs: pair,
+                    tag: String(r.tag || "关联").trim().slice(0, 12) || "关联",
+                    note: String(r.note || "").trim().slice(0, 160),
+                    secretTo: String(r.secretTo || "").trim(),
+                    updatedFloor: Number.isSafeInteger(Number(r.updatedFloor)) ? Number(r.updatedFloor) : -1,
+                    storyTime: String(r.storyTime || "").trim()
+                  }
+                : null;
+            })
+            .filter(Boolean)
         : [],
       clocks: Array.isArray(w.clocks) ? w.clocks : [],
       deceased: w.deceased && typeof w.deceased === "object" ? w.deceased : {},
@@ -340,7 +369,63 @@ export function normalizeChatState(raw) {
         lastGlobalEncounterFloor: Number.isSafeInteger(Number(em.lastGlobalEncounterFloor))
           ? Number(em.lastGlobalEncounterFloor)
           : -1
-      }
+      },
+      arcs: Array.isArray(w.arcs)
+        ? w.arcs
+            .filter((a) => a && typeof a === "object" && (a.npc || a.title))
+            .slice(0, MAX_ARCS)
+            .map((a) => ({
+              id: String(a.id || `arc_${Date.now().toString(36)}`),
+              npc: String(a.npc || "").trim(),
+              partner: String(a.partner || "").trim(),
+              title: String(a.title || "").trim(),
+              motif: String(a.motif || "").trim(),
+              status: a.status === "done" || a.status === "handover" ? a.status : "active",
+              step: Math.max(1, Math.min(6, Math.round(Number(a.step) || 1))),
+              totalSteps: Math.max(2, Math.min(4, Math.round(Number(a.totalSteps) || 3))),
+              outcomeTone: String(a.outcomeTone || "").trim(),
+              lastBeatSummary: String(a.lastBeatSummary || "").trim(),
+              fallout: String(a.fallout || "").trim(),
+              location: String(a.location || "").trim(),
+              surfacedOnStage: Boolean(a.surfacedOnStage),
+              startedFloor: Number.isSafeInteger(Number(a.startedFloor)) ? Number(a.startedFloor) : -1,
+              lastStepFloor: Number.isSafeInteger(Number(a.lastStepFloor)) ? Number(a.lastStepFloor) : -1,
+              lastStoryTime: String(a.lastStoryTime || "").trim()
+            }))
+        : [],
+      arcMeta: (() => {
+        const am = w.arcMeta && typeof w.arcMeta === "object" ? w.arcMeta : {};
+        const cleanTitles = {};
+        if (am.npcRecentTitles && typeof am.npcRecentTitles === "object") {
+          for (const [k, list] of Object.entries(am.npcRecentTitles)) {
+            if (!k || !Array.isArray(list)) continue;
+            cleanTitles[k] = list.map((x) => String(x || "").trim()).filter(Boolean).slice(-3);
+          }
+        }
+        const cleanTrack = {};
+        if (am.npcActivityTrack && typeof am.npcActivityTrack === "object") {
+          for (const [k, tr] of Object.entries(am.npcActivityTrack)) {
+            if (!k || !tr || typeof tr !== "object") continue;
+            cleanTrack[k] = {
+              lastLoc: String(tr.lastLoc || "").trim(),
+              staleCount: Math.max(0, Math.round(Number(tr.staleCount) || 0)),
+              locStaleCount: Math.max(0, Math.round(Number(tr.locStaleCount) || 0)),
+              recent: Array.isArray(tr.recent)
+                ? tr.recent.map((x) => String(x || "").trim()).filter(Boolean).slice(-3)
+                : [],
+              lastStoryTime: String(tr.lastStoryTime || "").trim()
+            };
+          }
+        }
+        return {
+          nextArcFloor: Number.isSafeInteger(Number(am.nextArcFloor)) ? Number(am.nextArcFloor) : -1,
+          recentMotifs: Array.isArray(am.recentMotifs)
+            ? am.recentMotifs.map((x) => String(x || "").trim()).filter(Boolean).slice(-6)
+            : [],
+          npcRecentTitles: cleanTitles,
+          npcActivityTrack: cleanTrack
+        };
+      })()
     }
   };
 }

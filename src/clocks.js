@@ -1,6 +1,14 @@
 import { CLOCK_OUTCOMES } from "./constants.js";
 import { callSubApi, parseJsonRobust } from "./api.js";
-import { extractStoryDate, fastHash, normalizeLocationCore, parseElapsedDays, textMentionsNpc } from "./text.js";
+import {
+  extractNarrativeForPresence,
+  extractStoryDate,
+  fastHash,
+  normalizeLocationCore,
+  parseElapsedDays,
+  stripEjsTemplates,
+  textMentionsNpc
+} from "./text.js";
 
 export { normalizeLocationCore };
 
@@ -144,7 +152,7 @@ export async function scanWorldbookForClocks(host, chatState, settings, rawEntri
 
   const batch = candidates.slice(0, 6);
   const promptText = batch
-    .map((c, idx) => `[${idx + 1}] ${c.name || "条目"}\n${c.content.slice(0, 800)}`)
+    .map((c, idx) => `[${idx + 1}] ${c.name || "条目"}\n${stripEjsTemplates(c.content).slice(0, 800)}`)
     .join("\n\n");
 
   const res = await callSubApi(
@@ -198,6 +206,7 @@ export function advanceFateClocks(chatState, latestText, settings) {
   if (nextDate) world.lastStoryDate = nextDate;
 
   const text = String(latestText || "");
+  const narrativeText = extractNarrativeForPresence(text);
   const careWords = /(照顾|喂食|送饭|救治|包扎|解毒|释放|放出来|探望|看望|陪伴|安抚|给水|送药)/;
   const negCareRe = /(不|没|未|拒绝|懒得|无暇|无法|不会|不想).{0,4}(照顾|喂食|送饭|救治|包扎|解毒|释放|放出来|探望|看望|陪伴|安抚|给水|送药)/;
   const newlyTriggered = [];
@@ -207,17 +216,17 @@ export function advanceFateClocks(chatState, latestText, settings) {
   for (const clk of world.clocks) {
     if (!clk || clk.status === "paused" || clk.status === "resolved") continue;
     const card = chatState.npcs?.[clk.npc];
-    const mentionsNpc = textMentionsNpc(text, clk.npc, card?.aliases || []);
+    const mentionsNpc = textMentionsNpc(narrativeText, clk.npc, card?.aliases || []);
     const locFull = String(clk.location || "").trim();
     const locCore = normalizeLocationCore(locFull);
     const mentionsLoc = Boolean(
-      (locFull.length >= 2 && text.includes(locFull)) ||
-        (locCore.length >= 2 && text.includes(locCore))
+      (locFull.length >= 2 && narrativeText.includes(locFull)) ||
+        (locCore.length >= 2 && narrativeText.includes(locCore))
     );
 
     if (clk.status === "active") {
       // If player visits/cares before deadline (without negated phrasing) -> reset elapsed timer!
-      if ((mentionsNpc || mentionsLoc) && careWords.test(text) && !negCareRe.test(text)) {
+      if ((mentionsNpc || mentionsLoc) && careWords.test(narrativeText) && !negCareRe.test(narrativeText)) {
         clk.elapsedDays = 0;
         resetClocks.push(clk);
         continue;

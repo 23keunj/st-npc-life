@@ -15,8 +15,12 @@ import {
 } from "./api.js";
 import { createClock, isDeceased, reviveOrUndoClock } from "./clocks.js";
 import { getEffectiveSystemPrompt } from "./engine.js";
-import { diagnoseEncounterStatus, resolveNpcStance, upsertWorldTrend } from "./livingWorld.js";
-import { detectInSceneNpcs, extractNarrativeForPresence } from "./text.js";
+import {
+  diagnoseEncounterStatus,
+  resolveEffectiveInScene,
+  resolveNpcStance,
+  upsertWorldTrend
+} from "./livingWorld.js";
 import { syncWorldbook } from "./worldbook.js";
 
 const POS_ORB_KEY = "npclife_v4_orb_pos";
@@ -671,8 +675,12 @@ export function mountUi(host, engine) {
 
   // Tab 1: Master/Detail Characters + Dedicated Deceased Memorial Archive
   const renderNpcsTab = (settings, chatState) => {
-    const recent = host.chat.getRecentAssistantMessages(1)[0]?.message || "";
-    const inScene = new Set(detectInSceneNpcs(extractNarrativeForPresence(recent), chatState.npcs));
+    const latestAssist = host.chat.getRecentAssistantMessages(1)[0];
+    const inScene = new Set(
+      resolveEffectiveInScene(chatState, latestAssist?.message || "", {
+        currentFloor: latestAssist?.message_id ?? null
+      })
+    );
     const godView = settings.livingWorld?.godView === true;
     const allNames = Object.keys(chatState.npcs || {});
     const livingNames = allNames.filter((n) => !isDeceased(chatState, n));
@@ -1017,14 +1025,18 @@ export function mountUi(host, engine) {
             ${(() => {
               const em = w.encounterMeta || {};
               const blockedSet = new Set(em.blockedNpcs || []);
-              const recent = host.chat.getRecentAssistantMessages(1)[0]?.message || "";
+              const latestAssist = host.chat.getRecentAssistantMessages(1)[0];
+              const recent = latestAssist?.message || "";
               const latestUser = host.chat.getLatestUserMessage?.() || "";
-              const inScene = detectInSceneNpcs(extractNarrativeForPresence(recent), chatState.npcs);
+              const currentFloor = Math.max(0, host.chat.lastMessageId?.() ?? 0);
+              const inScene = resolveEffectiveInScene(chatState, recent, {
+                currentFloor: latestAssist?.message_id ?? currentFloor
+              });
               const diag = diagnoseEncounterStatus(chatState, settings, {
                 recentReply: recent,
                 latestUserText: latestUser,
                 inSceneNames: inScene,
-                currentFloor: Math.max(0, host.chat.lastMessageId?.() ?? 0),
+                currentFloor,
                 playerName: host.chat.getPlayerInfo?.().name || "",
                 playerLocation: chatState.playerLocation || ""
               });

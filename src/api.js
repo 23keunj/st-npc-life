@@ -1,5 +1,5 @@
 import { MAX_DIAGNOSTIC_LOGS } from "./constants.js";
-import { estimateTokens } from "./text.js";
+import { estimateTokens, stripEjsTemplates } from "./text.js";
 
 const diagnosticLogs = [];
 
@@ -219,9 +219,10 @@ async function callViaTavernRelayOnce(host, api, messages, maxTokens, timeoutMs 
     throw new Error("未检测到酒馆转发接口（TavernHelper.generateRaw），请在「接口」开启直连模式");
   }
   // CRITICAL: Pass non-empty ordered_prompts + max_chat_history: 0 so ST NEVER injects main chat history!
+  // Strip raw EJS tags (<% ... %>) so TavernHelper/ST-Prompt-Template never compiles broken worldbook/prose scripts!
   const orderedPrompts = messages.map((m) => ({
     role: m.role || "user",
-    content: String(m.content || "")
+    content: stripEjsTemplates(String(m.content || ""))
   }));
   const customApi = {
     apiurl: normalizeRelayBaseUrl(api.apiurl),

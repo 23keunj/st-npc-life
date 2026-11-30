@@ -1,4 +1,4 @@
-export const VERSION = "4.2.2";
+export const VERSION = "4.2.3";
 export const PLUGIN_NAME = "NPC Life · 活世界";
 
 // Brand-new independent storage keys (zero collision with legacy Bifa)
@@ -161,6 +161,7 @@ export function createEmptyChatState() {
         blockedNpcs: [],
         cooldowns: {},
         lastInScene: [],
+        lastInSceneFloor: -1,
         secretRepeat: {},
         lastGlobalEncounterFloor: -1
       }

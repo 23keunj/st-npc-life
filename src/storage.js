@@ -335,6 +335,7 @@ export function normalizeChatState(raw) {
         lastInScene: Array.isArray(em.lastInScene)
           ? Array.from(new Set(em.lastInScene.map((n) => String(n || "").trim()).filter(Boolean)))
           : [],
+        lastInSceneFloor: Number.isSafeInteger(Number(em.lastInSceneFloor)) ? Number(em.lastInSceneFloor) : -1,
         secretRepeat: cleanSecretRepeat,
         lastGlobalEncounterFloor: Number.isSafeInteger(Number(em.lastGlobalEncounterFloor))
           ? Number(em.lastGlobalEncounterFloor)

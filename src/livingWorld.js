@@ -9,6 +9,7 @@ import {
   fastHash,
   matchNpcLocationCollision,
   parseElapsedDays,
+  stripEjsTemplates,
   textMentionsNpc
 } from "./text.js";
 import { formatWorldbookEntry } from "./worldbook.js";
@@ -118,6 +119,7 @@ function ensureEncounterMeta(chatState) {
   if (!Array.isArray(em.blockedNpcs)) em.blockedNpcs = [];
   if (!em.cooldowns || typeof em.cooldowns !== "object") em.cooldowns = {};
   if (!Array.isArray(em.lastInScene)) em.lastInScene = [];
+  if (!Number.isSafeInteger(Number(em.lastInSceneFloor))) em.lastInSceneFloor = -1;
   if (!em.secretRepeat || typeof em.secretRepeat !== "object") em.secretRepeat = {};
   if (!Number.isSafeInteger(Number(em.lastGlobalEncounterFloor))) em.lastGlobalEncounterFloor = -1;
   return em;
@@ -267,7 +269,50 @@ export function updatePresenceAndSnapshots(
     meta.lastGlobalEncounterFloor = safeFloor;
   }
   meta.lastInScene = Array.from(inSceneSet);
+  meta.lastInSceneFloor = safeFloor;
   return meta;
+}
+
+const MEMORY_OR_DISTANT_MENTION_RE =
+  /(想起|想到|听说|记得|提起|聊起|不知.{0,4}怎么样|不知道.{0,4}怎么样|想念|远在|外地|出国)/;
+
+/**
+ * Authoritative in-scene NPC resolver:
+ * Trusts fresh semantic `lastInScene` (even when empty `[]`) whenever updated for the current floor,
+ * and falls back to stripped-narrative matching excluding faraway NPCs when not yet updated.
+ */
+export function resolveEffectiveInScene(
+  chatState,
+  recentReply = "",
+  { latestUserText = "", currentFloor = null, includeUserMention = false } = {}
+) {
+  const npcs = chatState?.npcs || {};
+  const meta = chatState?.world?.encounterMeta;
+  const semFloor = Number(meta?.lastInSceneFloor);
+  const hasFloor = Number.isSafeInteger(Number(currentFloor));
+  const hasFreshSemantic =
+    Number.isSafeInteger(semFloor) && semFloor >= 0 && (!hasFloor || Number(currentFloor) <= semFloor + 1);
+
+  let base = [];
+  if (hasFreshSemantic) {
+    base = (Array.isArray(meta?.lastInScene) ? meta.lastInScene : []).filter(
+      (n) => npcs[n]?.tracked !== false && !isDeceased(chatState, n)
+    );
+  } else {
+    base = detectInSceneNpcs(extractNarrativeForPresence(recentReply), npcs).filter(
+      (n) => !isDeceased(chatState, n) && !DISTANT_LOC_RE.test(String(npcs[n]?.["位置"] || ""))
+    );
+  }
+
+  if (includeUserMention && latestUserText && !MEMORY_OR_DISTANT_MENTION_RE.test(latestUserText)) {
+    const userMentioned = detectInSceneNpcs(latestUserText, npcs);
+    for (const uName of userMentioned) {
+      if (isDeceased(chatState, uName)) continue;
+      if (DISTANT_LOC_RE.test(String(npcs[uName]?.["位置"] || ""))) continue;
+      if (!base.includes(uName)) base.push(uName);
+    }
+  }
+  return base;
 }
 
 /**
@@ -1352,7 +1397,8 @@ export function buildIsolatedNpcPacket(chatState, npcName, latestReply, isInScen
  */
 export async function runIsolatedNpcUpdates(host, chatState, settings, latestReply, opts = {}) {
   const maxNpcs = Math.max(1, Math.min(6, Number(settings.livingWorld?.isolatedMaxNpcs) || 3));
-  const inScene = detectInSceneNpcs(latestReply, chatState.npcs);
+  const narrativeReply = extractNarrativeForPresence(latestReply);
+  const inScene = resolveEffectiveInScene(chatState, narrativeReply, { currentFloor: opts.currentFloor ?? null });
   const candidates = Object.keys(chatState.npcs || {}).filter(
     (name) => chatState.npcs[name]?.tracked !== false && !isDeceased(chatState, name)
   );
@@ -1437,7 +1483,7 @@ export function buildMainPromptInjection(chatState, settings, recentText = "", o
       }
     }
 
-    const inScene = detectInSceneNpcs(extractNarrativeForPresence(recentText), chatState.npcs);
+    const inScene = resolveEffectiveInScene(chatState, recentText, { currentFloor: opts.currentFloor ?? null });
     if (!opts.splitStage && settings.livingWorld?.secretScriptEnabled !== false && inScene.length) {
       const secretLines = [];
       for (const name of inScene) {
@@ -1498,7 +1544,7 @@ export function buildMainPromptInjection(chatState, settings, recentText = "", o
   }
 
   if (!sections.length) return "";
-  return `<npc_life_parallel>\n${sections.join("\n\n")}\n</npc_life_parallel>`;
+  return stripEjsTemplates(`<npc_life_parallel>\n${sections.join("\n\n")}\n</npc_life_parallel>`);
 }
 
 /**
@@ -1516,11 +1562,11 @@ export function buildStagePromptInjection(chatState, settings, context = {}) {
   const playerName = String(context.playerName || "");
   const isContinue = Boolean(context.isContinue);
 
-  const narrativeRecent = extractNarrativeForPresence(recentReply);
-  const combinedPresenceText = [narrativeRecent, latestUserText].filter(Boolean).join("\n");
-  const inScene = detectInSceneNpcs(combinedPresenceText, chatState.npcs).filter(
-    (n) => !isDeceased(chatState, n)
-  );
+  const inScene = resolveEffectiveInScene(chatState, recentReply, {
+    latestUserText,
+    currentFloor,
+    includeUserMention: true
+  });
   const meta = ensureEncounterMeta(chatState);
   const hasOoc = detectExplicitOoc(latestUserText);
 
@@ -1737,5 +1783,5 @@ export function buildStagePromptInjection(chatState, settings, context = {}) {
     }
   }
 
-  return `<npc_life_stage>\n${blocks.join("\n\n")}\n</npc_life_stage>`;
+  return stripEjsTemplates(`<npc_life_stage>\n${blocks.join("\n\n")}\n</npc_life_stage>`);
 }

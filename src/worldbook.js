@@ -1,5 +1,5 @@
 import { KEYS, WB_FIELD_DEFS, WB_PRESETS } from "./constants.js";
-import { slimWorldbookEntries, textMentionsNpc } from "./text.js";
+import { slimWorldbookEntries, stripEjsTemplates, textMentionsNpc } from "./text.js";
 
 export function isOwnWorldbookEntry(entry) {
   if (!entry || typeof entry !== "object") return false;
@@ -77,7 +77,7 @@ export async function readRelevantWorldbook(host, settings, contextText, focusNa
     const entries = await host.worldbook.getEntries(bookName);
     for (const entry of entries) {
       if (shouldExcludeEntry(entry, excludes)) continue;
-      const content = String(entry.content || "").trim();
+      const content = stripEjsTemplates(entry.content || "").trim();
       if (!content) continue;
       const keys = getEntryKeys(entry);
       const constant = isEntryConstant(entry);
@@ -194,7 +194,7 @@ export function formatWorldbookEntry(chatState, settings) {
     }
   }
 
-  return headerLines.join("\n");
+  return stripEjsTemplates(headerLines.join("\n"));
 }
 
 /**

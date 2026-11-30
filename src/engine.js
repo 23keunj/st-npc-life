@@ -41,7 +41,8 @@ import {
   estimateTokens,
   extractNarrativeForPresence,
   extractStoryDate,
-  normalizeAliases
+  normalizeAliases,
+  stripEjsTemplates
 } from "./text.js";
 import { findNpcPersonaRef, formatWorldbookEntry, readRelevantWorldbook, syncWorldbook } from "./worldbook.js";
 
@@ -58,14 +59,14 @@ export const COMPACT_SYSTEM_PROMPT = `你是「NPC Life · 活世界」的后台
    - 允许并存「体己善意私心 / 现实灰度算计（藏半截情报、坐地起价、甩锅、试探套话）/ 有因可循的敌意暗算（当主角抢资源、当众打脸、露富或立场冲突时自然从戒备滑向敌对）」。善良守信者不强行黑化，但严禁因为主角客气、嘴炮或小恩小惠就把「敌对 / 戒备」洗白成「友善 / 亲密」。
    - 角色独处等待与幕后私生活的具体表现由性格、既有正文尺度与世界书基调决定：若世界书明示成人向基调或该角色在正文中本就频繁涉及亲密/欲念纠缠，独处时可忠于人设与既有尺度自然流露私密心绪或私人举动（切勿机械洁癖化）；若正文与世界书偏清水日常，则保持日常与克制，严禁无端强行插入逾矩内容。
 4. 时间推进、归属位置、生活动线流动与反雷同：核心三字段「当前在做 / 当前状态 / 位置」每轮必返且随剧情时刻推进，严禁换近义词原地踏步；「位置」必须写清归属或具名地标（如“主角家客厅 / 林霜自家公寓 / 城北药铺”），禁止只写“房间 / 家里 / 街道”等无主泛词；具体名词不可泛化。离场 NPC 随时间推移须按其身份锚点在私密居所与公共活动区（街市/茶楼酒馆/工作学习地/商业区/公共区/外出采买办事）之间自然流动，严禁全员长期死蹲私宅或偏僻死角原地打转（坐镇老巢的反派首领、明确被囚、重伤卧床、远行或设定足不出户者除外）。
-5. 角色筛选与在场核对：凡是在【最新回复】中实际在场互动、对话或有明确戏份的重要角色（无论正式姓名还是“姐姐/管家/老师”等固定核心称谓）全部识别平铺建档，只排除主角本人与无台词纯背景路人；昵称合并入正式名并写入 "别名"。同时在顶层 "在场NPC" 列出本轮正文中实际同场互动的角色正式名（仅在状态栏列表出现、未实际同场者勿列入）。
+5. 角色筛选与在场核对：凡是在【最新回复】中实际在场互动、对话或有明确戏份的重要角色（无论正式姓名还是“姐姐/管家/老师”等固定核心称谓）全部识别平铺建档，只排除主角本人与无台词纯背景路人；昵称合并入正式名并写入 "别名"。同时在顶层 "在场NPC" 每轮必返字符串数组：仅列出本轮正文中实际与主角同场互动的角色正式名，无人同场则必须返回空数组 []，严禁把状态栏/系统面板/回忆/谈及的外地或离场角色列入。
 6. 增量返回与分步推进：除核心三字段外，其余字段仅在有实质变化时返回，单字段控制在 1 句话内防截断；仅确实死亡的角色列入 "移除NPC"（远行/失联不移除）。若在场角色的「藏起来的打算」本轮已试探、受阻、实施或被识破，下轮必须推进到下一阶段（改策略/收手/曝光收尾）或显式返回 "" 清空，严禁原句照抄连挂多轮；「伤势/体力」痊愈亦返回 "" 清空。
 
 输出 JSON 结构：
 {
   "剧情时间": "YYYY-MM-DD HH:mm（严格以正文为准，无明确时间可省略）",
   "主角位置": "本轮正文结尾主角所处地点（简明具名，未移动可沿用旧值）",
-  "在场NPC": ["仅本轮正文中实际同场互动的角色正式名"],
+  "在场NPC": ["每轮必返：仅本轮正文中实际与主角同场互动的角色正式名，无人同场返回 []"],
   "移除NPC": ["仅确实死亡的已追踪角色名"],
   "世界近况": [{"地点":"城北/全域","内容":"公开大事件如戒严/天灾/祭典（仅正文新发生公开大事时返，平时省略）","范围":"公开|传闻"}],
   "幕后交集": [{"类型":"交易|赠物|合作|争执|暗算|求助|结盟|撞破|传信","参与":["角色A","角色B"],"地点":"地点","内容":"两个离场/关联角色私下发生的真实动作或事件（非闲聊，严守防全知，无则省略）","余波":"实质后果（如物品易手/添伤/债务/芥蒂/新盘算，且须同步写入双方状态卡对应字段）","传闻":"可选"}],
@@ -113,7 +114,7 @@ export const FULL_SYSTEM_PROMPT = `你是「NPC Life · 活世界」——维护
 5. 重要 NPC 判定、在场核对、别名与移除：
    - 仅实际出场/说话/行动且有明确姓名的角色（及固定核心称谓如姐姐/管家/老师）才建档；主角、无名角色与纯背景路人/店员不建档。
    - 揭示正式姓名或出现昵称/绰号时，统一合并在正式名下并写入「别名」数组；仅明确死亡的角色列入顶层「移除NPC」，远行/失联不移除。
-   - 顶层可选返回 "在场NPC": ["仅本轮正文中实际同场互动的角色正式名"]，切勿把仅在文末状态栏/系统面板列出但未出场互动的角色算作在场。
+   - 顶层每轮必返 "在场NPC": ["仅本轮正文中实际与主角同场互动的角色正式名"]（若无人同场则必须返回空数组 []）；切勿把仅在文末状态栏/系统面板/变量块列出、或在回忆与对话里谈及的外地/离场角色算作在场。
 6. 增量更新与「未完成事项」台账：
    - 核心三字段「当前在做 / 当前状态 / 位置」每轮必返；其余字段仅在有实质变化时返回，未返回字段自动沿用旧值。
    - 「未完成事项」只记录离散、可兑现的承诺/待办，内容须带具体物品/人名/地点与明确时间锚；兑现或放弃后改为「已完成 / 已作废」并写清「结果」。
@@ -125,7 +126,7 @@ export const FULL_SYSTEM_PROMPT = `你是「NPC Life · 活世界」——维护
 
 输出格式要求：
 - 只输出一个完整 JSON 对象，首个非空白字符必须是 {，最后一个必须是 }。禁止任何解释、Markdown 代码围栏及 <think> / <reasoning> 等思维标签；JSON 字符串内禁止裸换行。
-- 顶层键只能是 "剧情时间"、"主角位置"（简明具名写出本轮正文结尾主角所处地点，未移动可沿用旧值）、"在场NPC"（可选字符串数组）、"移除NPC"、"世界近况"（可选）、"幕后交集"（可选：[{"类型":"交易|赠物|合作|争执|暗算|求助|结盟|撞破|传信","参与":["角色A","角色B"],"地点":"","内容":"两个离场/关联角色私下发生的真实动作或事件（非闲聊，严守防全知）","余波":"实质后果（如物品易手/添伤/债务/芥蒂/新盘算，且须同步写入双方状态卡对应字段）","传闻":"可选"}]）、"新命运钟"（可选）与各 NPC 正式名（所有 NPC 一律平铺在顶层，不要包在分组数组里）。
+- 顶层键只能是 "剧情时间"、"主角位置"（简明具名写出本轮正文结尾主角所处地点，未移动可沿用旧值）、"在场NPC"（每轮必返字符串数组，无人同场返 []）、"移除NPC"、"世界近况"（可选）、"幕后交集"（可选：[{"类型":"交易|赠物|合作|争执|暗算|求助|结盟|撞破|传信","参与":["角色A","角色B"],"地点":"","内容":"两个离场/关联角色私下发生的真实动作或事件（非闲聊，严守防全知）","余波":"实质后果（如物品易手/添伤/债务/芥蒂/新盘算，且须同步写入双方状态卡对应字段）","传闻":"可选"}]）、"新命运钟"（可选）与各 NPC 正式名（所有 NPC 一律平铺在顶层，不要包在分组数组里）。
 - "剧情时间" 严格读取自【最新回复】标注时刻（"YYYY-MM-DD HH:mm"，无明确时间可省略，严禁自创超前时间线）。`;
 
 export function getEffectiveSystemPrompt(settings) {
@@ -209,15 +210,17 @@ export function buildUpdateMessages({
       "【世界阻力档位：硬核】推演 NPC 幕后行动时严格计较资源、伤病、利害与外部阻力；对手与算计者会主动布局、套话、向对家递消息、设局或背刺，计划受挫必付代价，错过即失效的危机或背叛可挂入「新命运钟」。"
     );
   }
+  // CRITICAL: Only run expand() on sysRule and customSegments — NEVER on worldbook, prose, user text, or cards!
+  // Otherwise raw/truncated <% ... %> EJS templates in worldbook or prose crash ST-Prompt-Template / TavernHelper.
   const staticMsg = staticParts.length
-    ? [{ role: "system", content: expand(staticParts.join("\n\n")) }]
+    ? [{ role: "system", content: stripEjsTemplates(staticParts.join("\n\n")) }]
     : [];
 
   const userContextMsg = latestUserText
     ? [
         {
           role: "system",
-          content: expand(
+          content: stripEjsTemplates(
             `【最新用户输入·仅供判断谁与主角同场，幕后未在场 NPC 严禁知晓此内容】\n${latestUserText}`
           )
         }
@@ -233,17 +236,19 @@ export function buildUpdateMessages({
     ? "自动建档：已开启（可为最新正文中实际出场且有明确姓名的新重要 NPC 建档）。"
     : "【仅更新已追踪 NPC】：自动建档已关闭，严禁为名单外的新角色建档，只返回已追踪名单中的角色。";
 
-  const userBody = [
-    `【最近正文回复（共 ${replyCount} 条，最后一条为最新剧情）】\n${repliesText}`,
-    chatState.storyTime ? `【上次记录剧情时间】${chatState.storyTime}` : "",
-    `【已追踪 NPC 名单】${trackedNames.length ? trackedNames.join("、") : "(暂无)"}`,
-    `【本轮疑似在场 NPC】${inSceneNames.length ? inSceneNames.join("、") : "(无)"}`,
-    autoTrackHint,
-    `【现有幕后状态卡（全量保留，如附带人设参考为只读请勿回写）】\n${cardsJson}`,
-    "请严格按系统规则输出本轮更新的纯 JSON 对象："
-  ]
-    .filter(Boolean)
-    .join("\n\n");
+  const userBody = stripEjsTemplates(
+    [
+      `【最近正文回复（共 ${replyCount} 条，最后一条为最新剧情）】\n${repliesText}`,
+      chatState.storyTime ? `【上次记录剧情时间】${chatState.storyTime}` : "",
+      `【已追踪 NPC 名单】${trackedNames.length ? trackedNames.join("、") : "(暂无)"}`,
+      `【本轮疑似在场 NPC】${inSceneNames.length ? inSceneNames.join("、") : "(无)"}`,
+      autoTrackHint,
+      `【现有幕后状态卡（全量保留，如附带人设参考为只读请勿回写）】\n${cardsJson}`,
+      "请严格按系统规则输出本轮更新的纯 JSON 对象："
+    ]
+      .filter(Boolean)
+      .join("\n\n")
+  );
 
   const messages = [
     ...renderCustomSegments(segs, "最前", expand),
@@ -252,7 +257,7 @@ export function buildUpdateMessages({
     ...renderCustomSegments(segs, "主提示词之后", expand),
     ...userContextMsg,
     ...renderCustomSegments(segs, "任务之前", expand),
-    { role: "user", content: expand(userBody) },
+    { role: "user", content: userBody },
     ...renderCustomSegments(segs, "任务之后", expand),
     ...renderCustomSegments(segs, "最后", expand)
   ];
@@ -528,22 +533,30 @@ export function mergeUpdateResponse(chatState, parsedData, settings, playerName 
         content: val["传闻"].trim()
       });
     }
-    if (inSceneNames.includes(targetName) && card?.["近期关键事件"]) {
-      recordKnows(chatState, {
-        npc: targetName,
-        fact: card["近期关键事件"],
-        source: "witness",
-        storyTime: chatState.storyTime
-      });
-    }
   }
 
+  const hasReportedInScene =
+    Array.isArray(parsedData["在场NPC"]) &&
+    parsedData["在场NPC"].every((x) => typeof x === "string");
   const reportedSet = new Set();
   for (const rawName of rawReportedInScene) {
     if (!rawName || (cleanPlayer && rawName === cleanPlayer) || GENERIC_TITLES.has(rawName)) continue;
     const resolved = findExistingNpcByNameOrAlias(chatState.npcs, rawName) || (chatState.npcs[rawName] ? rawName : "");
     if (resolved && !isDeceased(chatState, resolved)) {
       reportedSet.add(resolved);
+    }
+  }
+
+  const effectiveWitnessSet = hasReportedInScene ? reportedSet : new Set(inSceneNames);
+  for (const targetName of changedNpcs) {
+    const card = chatState.npcs[targetName];
+    if (effectiveWitnessSet.has(targetName) && card?.["近期关键事件"]) {
+      recordKnows(chatState, {
+        npc: targetName,
+        fact: card["近期关键事件"],
+        source: "witness",
+        storyTime: chatState.storyTime
+      });
     }
   }
 
@@ -577,7 +590,13 @@ export function mergeUpdateResponse(chatState, parsedData, settings, playerName 
     }
   }
 
-  return { changedNpcs, addedNpcs, reportedInScene: Array.from(reportedSet), addedInteractionIds };
+  return {
+    changedNpcs,
+    addedNpcs,
+    reportedInScene: Array.from(reportedSet),
+    hasReportedInScene,
+    addedInteractionIds
+  };
 }
 
 /**
@@ -655,12 +674,13 @@ export function createNpcLifeEngine(host) {
       await host.prompt.setStageInjection?.("", stageDepth);
       return { parallelText: "", stageText: "" };
     }
+    const currentFloor = Math.max(0, host.chat.lastMessageId?.() ?? 0);
     const parallelText = buildMainPromptInjection(chatState, settings, recentText, {
       includeNpcTable,
-      splitStage: stageEnabled
+      splitStage: stageEnabled,
+      currentFloor
     });
     const playerName = host.chat.getPlayerInfo?.().name || "";
-    const currentFloor = Math.max(0, host.chat.lastMessageId?.() ?? 0);
     const stageRole = settings.livingWorld?.stageInjectRole === "user" ? "user" : "system";
     const stageText = stageEnabled
       ? buildStagePromptInjection(chatState, settings, {
@@ -941,10 +961,12 @@ export function createNpcLifeEngine(host) {
     const { wbActive, includeNpcTable } = computeNativeInjOpts();
     const stageEnabled = settings.livingWorld?.enabled !== false && settings.livingWorld?.stageInjectEnabled !== false;
     const stageDepth = settings.livingWorld?.stageInjectDepth ?? 1;
+    const currentFloor = Math.max(0, host.chat.lastMessageId?.() ?? 0);
     const worldbookText = wbActive ? formatWorldbookEntry(chatState, settings) : "";
     const nativeInjectionText = buildMainPromptInjection(chatState, settings, recent, {
       includeNpcTable,
-      splitStage: stageEnabled
+      splitStage: stageEnabled,
+      currentFloor
     });
     const stageInjectionText = stageEnabled
       ? buildStagePromptInjection(chatState, settings, {
@@ -1162,9 +1184,13 @@ export function createNpcLifeEngine(host) {
         chatState.updateCount = (chatState.updateCount || 0) + 1;
         chatState.lastUpdateAt = Date.now();
 
-        const effectiveInScene = merged.reportedInScene?.length
+        const effectiveInScene = merged.hasReportedInScene
           ? merged.reportedInScene
-          : detectInSceneNpcs(narrativeLatest, chatState.npcs).filter((n) => !isDeceased(chatState, n));
+          : detectInSceneNpcs(narrativeLatest, chatState.npcs).filter(
+              (n) =>
+                !isDeceased(chatState, n) &&
+                !/(出国|外地|出差|千里之外|国外|海外|边境|异国)/.test(String(chatState.npcs[n]?.["位置"] || ""))
+            );
 
         // Local living-world tick (0 extra API calls)
         updatePresenceAndSnapshots(chatState, {
@@ -1222,7 +1248,10 @@ export function createNpcLifeEngine(host) {
         const cleanRecent = cleanReplyText(recent, 0);
 
         if (settings.livingWorld?.enabled && settings.livingWorld?.isolatedNpcCalls) {
-          const iso = await runIsolatedNpcUpdates(host, chatState, settings, cleanRecent, { budget });
+          const iso = await runIsolatedNpcUpdates(host, chatState, settings, cleanRecent, {
+            budget,
+            currentFloor: lastId
+          });
           if (iso.updated.length) {
             await persistState(null, true);
             return;

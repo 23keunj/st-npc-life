@@ -102,19 +102,43 @@ export function cleanReplyText(text, replyCharCap = 0) {
 }
 
 /**
- * Strip status bars, details, code blocks, and HTML comments for local in-scene & location detection
- * so character cards listed inside <status>/<状态栏>/<details> never cause false-positive presence.
+ * Strip raw or truncated EJS template tags (<% ... %>) so TavernHelper/ST-Prompt-Template
+ * never tries to compile broken script fragments inside worldbook, relay prompts, or injections.
+ */
+export function stripEjsTemplates(text) {
+  const s = String(text || "");
+  if (!s || (!s.includes("<%") && !s.includes("%>"))) return s;
+  return s
+    .replace(/<%[\s\S]*?%>/g, "")
+    .replace(/<%/g, "< %")
+    .replace(/%>/g, "% >")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+/**
+ * Strip status bars, MVU/variable blocks, custom system tags, details, code blocks, and HTML comments
+ * for local in-scene & location detection so off-stage cards listed inside UI panels never cause false-positive presence.
  */
 export function extractNarrativeForPresence(text) {
-  let out = cleanReplyText(text, 0);
+  let out = stripEjsTemplates(cleanReplyText(text, 0));
   if (!out) return "";
   out = out
-    .replace(
-      /<\s*(status|状态栏|details|summary|hud|panel)(?=[\s>/])[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi,
-      ""
-    )
     .replace(/```[\s\S]*?```/g, "")
-    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/<!--[\s\S]*?-->/g, "");
+  for (let i = 0; i < 2; i++) {
+    out = out
+      .replace(
+        /<\s*(status|statusblock|状态栏|details|summary|hud|panel|updatevariable|variables|variable|stat|stats|info|memory|memories|world_state|worldstate|npc_status|character_status|char_status|calendar|table|script|style|iframe|div)(?=[\s>/])[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi,
+        ""
+      )
+      .replace(
+        /<\s*([^>\s/]{1,24}(?:系统|状态|变量|面板|日志|数据|属性|关系|好感|档案|备忘|记录|总结|栏))(?=[\s>/])[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi,
+        ""
+      );
+  }
+  out = out
+    .replace(/^\s*_\.(?:set|assign|add|remove|delete|insert)\s*\([^)]*\);?\s*$/gm, "")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
   return out;

@@ -2475,59 +2475,97 @@ export function buildIsolatedNpcPacket(chatState, npcName, latestReply, isInScen
 }
 
 /**
- * Run isolated per-NPC updates with strict max cap, skipping deceased NPCs, staggered slightly to reduce 429 bursts.
+ * Run isolated per-NPC updates with strict max cap (1..10), supporting off / core / all modes,
+ * skipping deceased NPCs, and using a max-3 concurrency pool to reduce 429 bursts.
  */
 export async function runIsolatedNpcUpdates(host, chatState, settings, latestReply, opts = {}) {
-  const maxNpcs = Math.max(1, Math.min(6, Number(settings.livingWorld?.isolatedMaxNpcs) || 3));
+  const mode = opts.mode || settings.livingWorld?.isolatedMode || (settings.livingWorld?.isolatedNpcCalls ? "all" : "off");
+  if (mode === "off") return { updated: [], totalTokens: 0 };
+
+  const maxNpcs = Math.max(1, Math.min(10, Number(settings.livingWorld?.isolatedMaxNpcs) || 3));
   const narrativeReply = extractNarrativeForPresence(latestReply);
   const inScene = resolveEffectiveInScene(chatState, narrativeReply, { currentFloor: opts.currentFloor ?? null });
-  const candidates = Object.keys(chatState.npcs || {}).filter(
-    (name) => chatState.npcs[name]?.tracked !== false && !isDeceased(chatState, name)
-  );
+  const candidates = Object.keys(chatState.npcs || {}).filter((name) => {
+    const card = chatState.npcs[name];
+    if (!card || card.tracked === false || isDeceased(chatState, name)) return false;
+    if (mode === "core" && resolveNpcTier(card) !== "core") return false;
+    return true;
+  });
   if (!candidates.length) return { updated: [], totalTokens: 0 };
 
-  // Prioritize in-scene NPCs first, then remaining tracked NPCs up to maxNpcs
-  const ordered = [
-    ...inScene.filter((n) => candidates.includes(n)),
-    ...candidates.filter((n) => !inScene.includes(n))
-  ].slice(0, maxNpcs);
+  const tierRank = (name) => {
+    const t = resolveNpcTier(chatState.npcs[name]);
+    return t === "core" ? 0 : t === "normal" ? 1 : 2;
+  };
+  const inSceneSet = new Set(inScene);
+  const ordered = [...candidates]
+    .sort((a, b) => {
+      const aIn = inSceneSet.has(a) ? 0 : 1;
+      const bIn = inSceneSet.has(b) ? 0 : 1;
+      if (aIn !== bIn) return aIn - bIn;
+      return tierRank(a) - tierRank(b);
+    })
+    .slice(0, maxNpcs);
 
+  const isoMaxTokens = Math.max(1536, Math.min(8192, Number(settings.api?.maxTokens) || 4096));
   const updated = [];
   let totalTokens = 0;
+  let budgetExhausted = false;
+  const concurrency = Math.min(3, ordered.length);
+  let cursor = 0;
 
-  const tasks = ordered.map(async (name, idx) => {
-    if (idx > 0) await new Promise((r) => setTimeout(r, idx * 250));
-    const isIn = inScene.includes(name);
-    const packet = buildIsolatedNpcPacket(chatState, name, latestReply, isIn);
-    if (!packet) return;
-
-    const res = await callSubApi(
-      host,
-      settings,
-      [
-        { role: "system", content: "你是严格的防全知单角色幕后状态更新器。只输出合法 JSON 对象。" },
-        { role: "user", content: packet }
-      ],
-      { kind: `isolated:${name}`, budget: opts.budget, maxTokens: 700, cardChars: JSON.stringify(chatState.npcs[name]).length }
-    );
-    totalTokens += res.tokens || 0;
-    if (!res.ok) return;
-
-    const parsed = parseJsonRobust(res.text);
-    if (!parsed.ok || !parsed.data || typeof parsed.data !== "object") return;
-    const patch = parsed.data[name] && typeof parsed.data[name] === "object" ? parsed.data[name] : parsed.data;
-    const card = chatState.npcs[name];
-    if (!card) return;
-
-    for (const k of ["位置", "当前在做", "当前状态", "生活状态", "心事", "当前目标", "接下来想做", "近期关键事件"]) {
-      if (typeof patch[k] === "string" && patch[k].trim()) {
-        card[k] = patch[k].trim();
+  const runWorker = async (workerIdx) => {
+    while (cursor < ordered.length && !budgetExhausted) {
+      const idx = cursor++;
+      const name = ordered[idx];
+      if (workerIdx > 0 && idx === workerIdx) {
+        await new Promise((r) => setTimeout(r, workerIdx * 200));
+      } else if (idx >= concurrency) {
+        await new Promise((r) => setTimeout(r, 150));
       }
-    }
-    updated.push(name);
-  });
+      if (budgetExhausted) break;
 
-  await Promise.all(tasks);
+      const isIn = inSceneSet.has(name);
+      const packet = buildIsolatedNpcPacket(chatState, name, latestReply, isIn);
+      if (!packet) continue;
+
+      const res = await callSubApi(
+        host,
+        settings,
+        [
+          { role: "system", content: "你是严格的防全知单角色幕后状态更新器。只输出合法 JSON 对象。" },
+          { role: "user", content: packet }
+        ],
+        {
+          kind: `isolated:${name}`,
+          budget: opts.budget,
+          maxTokens: isoMaxTokens,
+          cardChars: JSON.stringify(chatState.npcs[name]).length
+        }
+      );
+      totalTokens += res.tokens || 0;
+      if (res.budgetBlocked) {
+        budgetExhausted = true;
+        break;
+      }
+      if (!res.ok) continue;
+
+      const parsed = parseJsonRobust(res.text);
+      if (!parsed.ok || !parsed.data || typeof parsed.data !== "object") continue;
+      const patch = parsed.data[name] && typeof parsed.data[name] === "object" ? parsed.data[name] : parsed.data;
+      const card = chatState.npcs[name];
+      if (!card) continue;
+
+      for (const k of ["位置", "当前在做", "当前状态", "生活状态", "心事", "当前目标", "接下来想做", "近期关键事件"]) {
+        if (typeof patch[k] === "string" && patch[k].trim()) {
+          card[k] = patch[k].trim();
+        }
+      }
+      updated.push(name);
+    }
+  };
+
+  await Promise.all(Array.from({ length: concurrency }, (_, w) => runWorker(w)));
   return { updated, totalTokens };
 }
 

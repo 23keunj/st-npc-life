@@ -1,4 +1,4 @@
-export const VERSION = "4.3.1";
+export const VERSION = "4.3.2";
 export const PLUGIN_NAME = "NPC Life · 活世界";
 
 // Brand-new independent storage keys (zero collision with legacy Bifa)
@@ -47,6 +47,8 @@ export const WB_PRESETS = {
 
 export const NPC_STANCES = ["亲密", "友善", "中立", "戒备", "敌对"];
 export const NPC_TIERS = ["core", "normal", "minor"];
+export const REASONING_EFFORT_LEVELS = ["default", "off", "low", "medium", "high", "max"];
+export const ISOLATED_MODES = ["off", "core", "all"];
 
 export const CLOCK_OUTCOMES = {
   dead: { label: "死亡", icon: "💀", fatal: true },
@@ -76,7 +78,7 @@ export function createDefaultSettings() {
     uiLayout: "auto", // "auto" | "desktop" | "mobile"
 
     // Sub-API config (STRICTLY secondary API only, 0 main-model fallback)
-    apiProfiles: [], // [{ id, name, apiurl, key, model, direct, temperature, sendTemperature, extraBody, maxTokens, timeoutSec }]
+    apiProfiles: [], // [{ id, name, apiurl, key, model, direct, temperature, sendTemperature, reasoningEffort, extraBody, maxTokens, timeoutSec }]
     activeApiProfileId: "",
     api: {
       apiurl: "",
@@ -85,6 +87,7 @@ export function createDefaultSettings() {
       direct: true,
       temperature: 0.5,
       sendTemperature: true,
+      reasoningEffort: "default",
       extraBody: "",
       maxTokens: 4096,
       timeoutSec: 90
@@ -119,6 +122,7 @@ export function createDefaultSettings() {
       arcIntensity: "normal", // "off" | "normal" | "lively": off-stage multi-beat arc director
       encounterFrequency: "normal", // "off" | "low" | "normal" | "high"
       worldFriction: "gentle", // "gentle" | "realistic" | "hardcore"
+      isolatedMode: "off", // "off" | "core" | "all"
       isolatedNpcCalls: false,
       isolatedMaxNpcs: 3,
       fateClocks: true,

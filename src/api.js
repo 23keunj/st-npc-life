@@ -133,6 +133,40 @@ function isErrorTextPayload(text) {
   return s.startsWith("[API 错误]") || s.startsWith("[API Error]") || /^API Error:/i.test(s);
 }
 
+export function buildReasoningPayload(api, variant = "primary") {
+  const level = String(api?.reasoningEffort || "default").trim().toLowerCase();
+  if (!level || level === "default" || variant === "strip") return {};
+  const hint = `${api?.model || ""} ${api?.apiurl || ""}`.toLowerCase();
+  const isDeepSeekOrArk = /deepseek|volces|ark\.|doubao/i.test(hint);
+  const isQwenOrSilicon = /qwen|dashscope|aliyuncs|siliconflow/i.test(hint);
+  if (level === "off") {
+    if (variant === "alt_off") {
+      return isDeepSeekOrArk
+        ? { enable_thinking: false }
+        : isQwenOrSilicon
+          ? { reasoning_effort: "none" }
+          : { enable_thinking: false };
+    }
+    return isDeepSeekOrArk
+      ? { thinking: { type: "disabled" } }
+      : isQwenOrSilicon
+        ? { enable_thinking: false }
+        : { reasoning_effort: "none" };
+  }
+  if (level === "low" || level === "medium" || level === "high" || level === "max") {
+    return { reasoning_effort: level };
+  }
+  return {};
+}
+
+function isReasoningParamErr(msg) {
+  const s = String(msg || "");
+  return (
+    /(reasoning_effort|enable_thinking|thinking)/i.test(s) &&
+    /(unsupported|unknown|unrecognized|invalid|unexpected|not allowed|extra_forbidden|does not support|不支持|无效|未知)/i.test(s)
+  );
+}
+
 function parseExtraBodyJson(raw) {
   const s = String(raw || "").trim();
   if (!s) return null;
@@ -165,6 +199,7 @@ async function fetchDirectOnce(api, messages, maxTokens, signal, opts = {}) {
   if (maxTokens != null && Number(maxTokens) > 0) {
     body.max_tokens = Math.round(Number(maxTokens));
   }
+  Object.assign(body, buildReasoningPayload(api, opts.reasoningVariant || "primary"));
   const extra = parseExtraBodyJson(api.extraBody);
   if (extra) {
     Object.assign(body, extra);
@@ -308,12 +343,12 @@ export async function callSubApi(host, settings, messages, opts = {}) {
   const timeoutMs = Math.max(15, Math.min(240, Number(api.timeoutSec) || 90)) * 1000;
   let maxTokens = opts.maxTokens != null ? opts.maxTokens : Number(api.maxTokens) || 4096;
 
-  const execOnce = async (mt) => {
+  const execOnce = async (mt, reasoningVariant = "primary") => {
     const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
     const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
     try {
       if (api.direct !== false) {
-        return await fetchDirectOnce(api, messages, mt, controller?.signal, { kind });
+        return await fetchDirectOnce(api, messages, mt, controller?.signal, { kind, reasoningVariant });
       }
       return await callViaTavernRelayOnce(host, api, messages, mt, timeoutMs);
     } finally {
@@ -324,24 +359,43 @@ export async function callSubApi(host, settings, messages, opts = {}) {
   try {
     let result;
     try {
-      result = await execOnce(maxTokens);
+      result = await execOnce(maxTokens, "primary");
     } catch (err) {
       const msg = String(err?.message || err);
       if (isMaxTokensConflict(msg)) {
-        result = await execOnce(null);
+        result = await execOnce(null, "primary");
       } else if (isMaxTokensRangeErr(msg) && maxTokens != null) {
         try {
-          result = await execOnce(null);
+          result = await execOnce(null, "primary");
         } catch (omitErr) {
           if (maxTokens > 8192) {
-            result = await execOnce(8192);
+            result = await execOnce(8192, "primary");
           } else {
             throw omitErr;
           }
         }
+      } else if (
+        api.direct !== false &&
+        api.reasoningEffort &&
+        api.reasoningEffort !== "default" &&
+        isReasoningParamErr(msg)
+      ) {
+        if (api.reasoningEffort === "off") {
+          try {
+            result = await execOnce(maxTokens, "alt_off");
+          } catch (altErr) {
+            if (isReasoningParamErr(altErr?.message || altErr)) {
+              result = await execOnce(maxTokens, "strip");
+            } else {
+              throw altErr;
+            }
+          }
+        } else {
+          result = await execOnce(maxTokens, "strip");
+        }
       } else if (err?.status === 429 && !opts.noRetry429) {
         await new Promise((r) => setTimeout(r, 1200));
-        result = await execOnce(maxTokens);
+        result = await execOnce(maxTokens, "primary");
       } else {
         throw err;
       }
@@ -369,6 +423,9 @@ export async function callSubApi(host, settings, messages, opts = {}) {
   } catch (err) {
     const durationMs = Date.now() - started;
     let reason = err?.name === "AbortError" ? `请求超时（>${Math.round(timeoutMs / 1000)}s）` : String(err?.message || err);
+    if (reason.trim() === "<none>" && durationMs >= 100000) {
+      reason += "（疑似上游/反代约 120s 网关超时断流，建议压低输入 Token 或调低思考程度）";
+    }
     if (api.direct !== false && /failed to fetch|networkerror|load failed|cors/i.test(reason)) {
       reason += "（疑似浏览器跨域 CORS 拦截，请在「接口」关闭「浏览器直连」改走酒馆转发）";
     }

@@ -208,13 +208,14 @@ export function mountUi(host, engine) {
     const top = clamp(pos?.top ?? defaultTop, 10, Math.max(10, vh - orbW - 10));
 
     if (autoHide) {
-      if (!pos || snapEdge) {
+      const edgeThreshold = snapEdge ? 44 : 24;
+      if (!pos) {
         dockSide = left + orbW / 2 < vw / 2 ? "left" : "right";
         left = dockSide === "left" ? 0 : Math.max(0, vw - orbW);
-      } else if (left <= 24) {
+      } else if (left <= edgeThreshold) {
         dockSide = "left";
         left = 0;
-      } else if (left + orbW >= vw - 24) {
+      } else if (left + orbW >= vw - edgeThreshold) {
         dockSide = "right";
         left = Math.max(0, vw - orbW);
       } else {
@@ -477,14 +478,14 @@ export function mountUi(host, engine) {
     const dot = orb.querySelector("#nl4-orb-dot");
     if (dot) dot.classList.toggle("warn", !isSubApiConfigured(s));
     if (s.orbAutoHideEdge === false) {
+      dockSide = "";
       orb.classList.remove("docked-left", "docked-right");
     } else if (!isOrbDragging) {
-      if (!dockSide) {
-        const { vw } = getSafeViewport();
-        const curLeft = parseFloat(orb.style.left);
-        dockSide = Number.isFinite(curLeft) && curLeft + 24 < vw / 2 ? "left" : "right";
+      if (dockSide === "left" || dockSide === "right") {
+        applyEdgeDockState(dockSide);
+      } else {
+        orb.classList.remove("docked-left", "docked-right");
       }
-      applyEdgeDockState(dockSide);
     }
   };
 
@@ -1317,6 +1318,18 @@ export function mountUi(host, engine) {
             <label>最大输出 Token（多角色建议 ≥ 4096）<input class="nl4-input" type="number" min="512" max="32768" step="512" data-api="maxTokens" value="${esc(api.maxTokens)}"></label>
           </div>
           <div class="nl4-setting-list" style="margin-top:8px">
+            ${renderControlRow({
+              title: "思考程度（DeepSeek / 推理模型）",
+              desc: "仅浏览器直连生效；选低/中/高/极高建议把最大输出 Token 调至 8192+，不兼容的中转会自动回退",
+              controlHtml: `<select class="nl4-input nl4-select-sm" data-api="reasoningEffort">
+                <option value="default" ${(api.reasoningEffort || "default") === "default" ? "selected" : ""}>默认（不传参数）</option>
+                <option value="off" ${api.reasoningEffort === "off" ? "selected" : ""}>关闭思考（极速/省钱）</option>
+                <option value="low" ${api.reasoningEffort === "low" ? "selected" : ""}>低（Low · 轻量思考）</option>
+                <option value="medium" ${api.reasoningEffort === "medium" ? "selected" : ""}>中（Medium · 均衡）</option>
+                <option value="high" ${api.reasoningEffort === "high" ? "selected" : ""}>高（High · 深度）</option>
+                <option value="max" ${api.reasoningEffort === "max" ? "selected" : ""}>极高（Max · 满血）</option>
+              </select>`
+            })}
             ${renderControlRow({ title: "请求超时秒数", desc: "超过设定秒数自动中止，避免后台卡死（15~240 秒）", controlHtml: `<input class="nl4-input nl4-num" type="number" min="15" max="240" data-api="timeoutSec" value="${esc(api.timeoutSec)}">` })}
             ${renderToggleRow({ title: "浏览器直连副 API（推荐）", desc: "开启后直接请求上述端点；若遇跨域 CORS 拦截再关闭改走酒馆转发", attrs: 'data-api="direct"', checked: api.direct !== false })}
           </div>
@@ -1482,8 +1495,16 @@ export function mountUi(host, engine) {
             ${renderToggleRow({ title: "启用轻量「世界近况」（0 额外请求）", desc: "记录封城/天灾/祭典等公共大事并同轮喂给幕后 NPC，保持大环境连贯", attrs: 'data-lw="worldTrendsEnabled"', checked: lw.worldTrendsEnabled !== false })}
             ${renderToggleRow({ title: "启用命运钟与真实死亡后果", desc: "按剧情天数推进危机倒计时；死亡自动生成现场遗留痕迹并严防诈尸", attrs: 'data-lw="fateClocks"', checked: lw.fateClocks })}
             ${renderToggleRow({ title: "正文危机自动挂命运钟（0 额外请求）", desc: "正文出现中毒/囚禁断粮/重伤垂危等限时危机时，由主更新顺带挂钟", attrs: 'data-lw="autoCreateClocksFromProse"', checked: lw.autoCreateClocksFromProse !== false })}
-            ${renderToggleRow({ title: "按角色隔离侧写（进阶防全知）", desc: "每轮按单个角色隔离上下文独立请求副 API（会增加本轮请求次数）", attrs: 'data-lw="isolatedNpcCalls"', checked: lw.isolatedNpcCalls })}
-            ${renderControlRow({ title: "隔离侧写单轮人数上限", desc: "限制开启隔离侧写时每轮最多更新多少个角色（1~6 人）", controlHtml: `<input class="nl4-input nl4-num" type="number" min="1" max="6" data-lw="isolatedMaxNpcs" value="${esc(lw.isolatedMaxNpcs)}">` })}
+            ${renderControlRow({
+              title: "按角色隔离侧写（进阶防全知）",
+              desc: "每轮按单个角色隔离上下文独立请求副 API（开启会增加本轮请求次数，请留意下方每轮副 API 请求上限）",
+              controlHtml: `<select class="nl4-input nl4-select-sm" data-lw="isolatedMode">
+                <option value="off" ${(lw.isolatedMode || (lw.isolatedNpcCalls ? "all" : "off")) === "off" ? "selected" : ""}>关闭隔离侧写（默认 · 省请求）</option>
+                <option value="core" ${(lw.isolatedMode || (lw.isolatedNpcCalls ? "all" : "off")) === "core" ? "selected" : ""}>仅 ⭐ 核心角色隔离侧写（推荐）</option>
+                <option value="all" ${(lw.isolatedMode || (lw.isolatedNpcCalls ? "all" : "off")) === "all" ? "selected" : ""}>全部角色隔离侧写（上限 10 人）</option>
+              </select>`
+            })}
+            ${renderControlRow({ title: "隔离侧写单轮人数上限", desc: "限制开启隔离侧写时每轮最多更新多少个角色（1~10 人；人数多时请同步调大下方每轮请求硬上限）", controlHtml: `<input class="nl4-input nl4-num" type="number" min="1" max="10" data-lw="isolatedMaxNpcs" value="${esc(lw.isolatedMaxNpcs)}">` })}
             ${renderToggleRow({ title: "自动增量扫描世界书危机", desc: "按条目哈希增量提取世界书里的潜伏命运钟（默认关，可去活世界页手动扫）", attrs: 'data-lw="autoScanWorldbook"', checked: lw.autoScanWorldbook })}
           </div>
         </div>
@@ -1548,7 +1569,7 @@ export function mountUi(host, engine) {
           <div class="nl4-setting-list" style="margin-top:6px">
             ${renderToggleRow({ title: "智能省 Token 瘦身", desc: "世界书相关度上限 + 人设一次性注入 + 紧凑 JSON + 缓存前缀（保留完整正文与状态卡）", attrs: 'data-cost="tokenSlimMode"', checked: cost.tokenSlimMode !== false })}
             ${renderToggleRow({ title: "跳过无变化空转轮（可选省钱）", desc: "无在场 NPC 且剧情时间未推进时省 1 次请求；默认关以保持幕后每轮活跃", attrs: 'data-cost="skipIdleTurns"', checked: cost.skipIdleTurns === true })}
-            ${renderControlRow({ title: "每轮副 API 请求硬上限", desc: "设为 0 即纯本地零消耗模式，彻底防止意外刷爆额度", controlHtml: `<input class="nl4-input nl4-num" type="number" min="0" max="10" data-cost="maxSubApiCallsPerTurn" value="${esc(cost.maxSubApiCallsPerTurn)}">` })}
+            ${renderControlRow({ title: "每轮副 API 请求硬上限", desc: "设为 0 即纯本地零消耗模式，彻底防止意外刷爆额度（0~20 次；开 10 人隔离侧写建议 ≥ 11）", controlHtml: `<input class="nl4-input nl4-num" type="number" min="0" max="20" data-cost="maxSubApiCallsPerTurn" value="${esc(cost.maxSubApiCallsPerTurn)}">` })}
             ${renderControlRow({ title: "单轮最多更新 NPC 数（0 = 不限）", desc: "优先更新在场、支线与 ⭐ 核心角色，其余常驻/边缘角色按间隔轮换，防止一次更新太多角色导致模型偷懒", controlHtml: `<input class="nl4-input nl4-num" type="number" min="0" max="20" data-cost="maxNpcsPerUpdate" value="${esc(cost.maxNpcsPerUpdate ?? 6)}">` })}
             ${renderControlRow({ title: "世界书读取字数上限", desc: "控制单次喂给副 API 的世界书总量（1,000 ~ 30,000 字）", controlHtml: `<input class="nl4-input nl4-num" type="number" min="1000" max="30000" step="500" data-cost="worldbookCharCap" value="${esc(cost.worldbookCharCap)}">` })}
             ${renderControlRow({ title: "单条正文字数上限（0 = 不截断）", desc: "默认 0 完整保留全部正文与状态栏，仅清思维链噪音", controlHtml: `<input class="nl4-input nl4-num" type="number" min="0" max="20000" step="500" data-cost="replyCharCap" value="${esc(cost.replyCharCap)}">` })}
@@ -2209,6 +2230,14 @@ export function mountUi(host, engine) {
         s[k] = el.type === "checkbox" ? el.checked : el.value;
         return s;
       });
+      if (k === "orbAutoHideEdge") {
+        const curLeft = parseFloat(orb.style.left);
+        const curTop = parseFloat(orb.style.top);
+        if (Number.isFinite(curLeft) && Number.isFinite(curTop)) {
+          applyOrbPos({ left: curLeft, top: curTop }, false);
+        }
+        syncOrbStatus();
+      }
       return;
     }
     if (el.dataset.settingNum) {
@@ -2259,8 +2288,11 @@ export function mountUi(host, engine) {
       const k = el.dataset.lw;
       const fn = (s) => {
         if (el.type === "checkbox") s.livingWorld[k] = el.checked;
-        else if (el.tagName === "SELECT") s.livingWorld[k] = el.value;
-        else s.livingWorld[k] = Math.max(1, Math.min(6, Math.round(Number(el.value) || 3)));
+        else if (k === "isolatedMode") {
+          s.livingWorld.isolatedMode = el.value;
+          s.livingWorld.isolatedNpcCalls = el.value !== "off";
+        } else if (el.tagName === "SELECT") s.livingWorld[k] = el.value;
+        else s.livingWorld[k] = Math.max(1, Math.min(10, Math.round(Number(el.value) || 3)));
         return s;
       };
       if (el.type === "checkbox" || el.tagName === "SELECT") engine.updateSettings(fn);
@@ -2326,7 +2358,7 @@ export function mountUi(host, engine) {
       const k = el.dataset.cost;
       const fn = (s) => {
         if (el.type === "checkbox") s.cost[k] = el.checked;
-        else if (k === "maxSubApiCallsPerTurn") s.cost[k] = Math.max(0, Math.min(10, Math.round(Number(el.value) || 0)));
+        else if (k === "maxSubApiCallsPerTurn") s.cost[k] = Math.max(0, Math.min(20, Math.round(Number(el.value) || 0)));
         else if (k === "maxNpcsPerUpdate") s.cost[k] = Math.max(0, Math.min(20, Math.round(Number(el.value) || 0)));
         else if (k === "worldbookCharCap") s.cost[k] = Math.max(1000, Math.min(30000, Math.round(Number(el.value) || 6000)));
         else if (k === "replyCharCap") {

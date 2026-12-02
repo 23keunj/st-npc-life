@@ -1,10 +1,12 @@
 import {
+  ISOLATED_MODES,
   KEYS,
   MAX_ARCS,
   MAX_FLOOR_SNAPSHOTS,
   MAX_RELATIONS,
   NPC_STANCES,
   NPC_TIERS,
+  REASONING_EFFORT_LEVELS,
   WB_PRESETS,
   createBlankNpcCard,
   createDefaultSettings,
@@ -25,6 +27,8 @@ export function sanitizeApiProfile(raw = {}, fallbackIdx = 0) {
   const temp = Number(src.temperature);
   const maxTok = Number(src.maxTokens);
   const timeout = Number(src.timeoutSec);
+  const rawEffort = String(src.reasoningEffort || "default").trim().toLowerCase();
+  const reasoningEffort = REASONING_EFFORT_LEVELS.includes(rawEffort) ? rawEffort : "default";
   return {
     id,
     name,
@@ -34,6 +38,7 @@ export function sanitizeApiProfile(raw = {}, fallbackIdx = 0) {
     direct: src.direct !== false,
     temperature: Number.isFinite(temp) ? Math.max(0, Math.min(2, temp)) : 0.5,
     sendTemperature: src.sendTemperature !== false,
+    reasoningEffort,
     extraBody: String(src.extraBody || "").trim(),
     maxTokens: Number.isFinite(maxTok) && maxTok > 0 ? Math.round(maxTok) : 4096,
     timeoutSec: Number.isFinite(timeout) ? Math.max(15, Math.min(240, Math.round(timeout))) : 90
@@ -65,6 +70,21 @@ function mergeSettings(raw) {
     : [];
   const activeId = String(raw.activeApiProfileId || "").trim();
   const activeApiProfileId = profiles.some((p) => p.id === activeId) ? activeId : "";
+  const rawApiEffort = String(raw.api?.reasoningEffort || "default").trim().toLowerCase();
+  const validApiEffort = REASONING_EFFORT_LEVELS.includes(rawApiEffort) ? rawApiEffort : "default";
+  const validIsolatedMode = ISOLATED_MODES.includes(lwRaw.isolatedMode)
+    ? lwRaw.isolatedMode
+    : lwRaw.isolatedNpcCalls === true
+      ? "all"
+      : "off";
+  const rawIsolatedMax = Number(lwRaw.isolatedMaxNpcs);
+  const isolatedMaxNpcs = Number.isFinite(rawIsolatedMax)
+    ? Math.max(1, Math.min(10, Math.round(rawIsolatedMax)))
+    : base.livingWorld.isolatedMaxNpcs;
+  const rawMaxSubCalls = Number(raw.cost?.maxSubApiCallsPerTurn);
+  const maxSubApiCallsPerTurn = Number.isFinite(rawMaxSubCalls)
+    ? Math.max(0, Math.min(20, Math.round(rawMaxSubCalls)))
+    : base.cost.maxSubApiCallsPerTurn;
 
   return {
     ...base,
@@ -76,6 +96,7 @@ function mergeSettings(raw) {
       ...base.api,
       ...(raw.api || {}),
       sendTemperature: raw.api?.sendTemperature !== false,
+      reasoningEffort: validApiEffort,
       extraBody: String(raw.api?.extraBody || "").trim()
     },
     worldbook: {
@@ -97,11 +118,15 @@ function mergeSettings(raw) {
       npcInteractionsEnabled: lwRaw.npcInteractionsEnabled !== false,
       arcIntensity: validArcIntensity,
       encounterFrequency: validFreq,
-      worldFriction: validFriction
+      worldFriction: validFriction,
+      isolatedMode: validIsolatedMode,
+      isolatedNpcCalls: validIsolatedMode !== "off",
+      isolatedMaxNpcs
     },
     cost: {
       ...base.cost,
       ...(raw.cost || {}),
+      maxSubApiCallsPerTurn,
       maxNpcsPerUpdate: Number.isFinite(Number(raw.cost?.maxNpcsPerUpdate))
         ? Math.max(0, Math.min(20, Math.round(Number(raw.cost.maxNpcsPerUpdate))))
         : base.cost.maxNpcsPerUpdate
@@ -249,13 +274,18 @@ export function loadSettings(host) {
 
     if (typeof nl.enabled === "boolean") settings.enabled = nl.enabled;
     if (typeof nl.compactPrompt === "boolean") settings.compactPrompt = nl.compactPrompt;
-    if (typeof nl.isolatedNpcCalls === "boolean") settings.livingWorld.isolatedNpcCalls = nl.isolatedNpcCalls;
-    if (Number.isFinite(Number(nl.isolatedMaxNpcs))) settings.livingWorld.isolatedMaxNpcs = Number(nl.isolatedMaxNpcs);
+    if (typeof nl.isolatedNpcCalls === "boolean") {
+      settings.livingWorld.isolatedNpcCalls = nl.isolatedNpcCalls;
+      if (nl.isolatedNpcCalls) settings.livingWorld.isolatedMode = "all";
+    }
+    if (Number.isFinite(Number(nl.isolatedMaxNpcs))) {
+      settings.livingWorld.isolatedMaxNpcs = Math.max(1, Math.min(10, Math.round(Number(nl.isolatedMaxNpcs))));
+    }
     if (typeof nl.fateClocks === "boolean") settings.livingWorld.fateClocks = nl.fateClocks;
     if (typeof nl.godView === "boolean") settings.livingWorld.godView = nl.godView;
     if (typeof nl.autoScanWorldbook === "boolean") settings.livingWorld.autoScanWorldbook = nl.autoScanWorldbook;
     if (Number.isFinite(Number(nl.maxSubApiCallsPerTurn))) {
-      settings.cost.maxSubApiCallsPerTurn = Math.max(0, Number(nl.maxSubApiCallsPerTurn));
+      settings.cost.maxSubApiCallsPerTurn = Math.max(0, Math.min(20, Math.round(Number(nl.maxSubApiCallsPerTurn))));
     }
     if (Number.isFinite(Number(nl.worldbookCharCap))) {
       settings.cost.worldbookCharCap = Math.max(1000, Math.min(30000, Number(nl.worldbookCharCap)));

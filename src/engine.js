@@ -796,6 +796,7 @@ export function createNpcLifeEngine(host) {
         direct: p.direct !== false,
         temperature: p.temperature,
         sendTemperature: p.sendTemperature !== false,
+        reasoningEffort: p.reasoningEffort || "default",
         extraBody: p.extraBody || "",
         maxTokens: p.maxTokens,
         timeoutSec: p.timeoutSec
@@ -1371,10 +1372,12 @@ export function createNpcLifeEngine(host) {
         const recent = host.chat.getRecentAssistantMessages(1)[0]?.message || "";
         const cleanRecent = cleanReplyText(recent, 0);
 
-        if (settings.livingWorld?.enabled && settings.livingWorld?.isolatedNpcCalls) {
+        const isoMode = settings.livingWorld?.isolatedMode || (settings.livingWorld?.isolatedNpcCalls ? "all" : "off");
+        if (settings.livingWorld?.enabled && isoMode !== "off") {
           const iso = await runIsolatedNpcUpdates(host, chatState, settings, cleanRecent, {
             budget,
-            currentFloor: lastId
+            currentFloor: lastId,
+            mode: isoMode
           });
           if (iso.updated.length) {
             await persistState(null, true);

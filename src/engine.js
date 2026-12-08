@@ -645,6 +645,7 @@ export function createNpcLifeEngine(host) {
   let runningUpdateForce = false;
   let lastGenGuardKey = "";
   let runningBeforeGen = null;
+  let worldbookDirty = false;
 
   const emitChange = () => {
     for (const fn of listeners) {
@@ -738,6 +739,7 @@ export function createNpcLifeEngine(host) {
     if (shouldSyncWb) {
       try {
         await syncWorldbook(host, chatState, settings);
+        worldbookDirty = false;
       } catch (err) {
         console.warn("[NPCLife v4] 同步世界书失败:", err);
       }
@@ -747,6 +749,22 @@ export function createNpcLifeEngine(host) {
     await applyPromptInjections({ recentText: recent, latestUserText });
     emitChange();
     return chatState;
+  };
+
+  // Defer worldbook writes after settings changes; flushed before a real generation.
+  const markWorldbookDirty = () => {
+    worldbookDirty = true;
+  };
+
+  const flushWorldbookDirty = async () => {
+    if (!worldbookDirty) return;
+    worldbookDirty = false;
+    try {
+      await syncWorldbook(host, chatState, settings);
+    } catch (err) {
+      worldbookDirty = true;
+      console.warn("[NPCLife v4] 同步世界书失败:", err);
+    }
   };
 
   // --- API Profile Presets ---
@@ -1369,6 +1387,7 @@ export function createNpcLifeEngine(host) {
       await Promise.resolve();
       try {
         budget.reset(guardKey, settings.cost?.maxSubApiCallsPerTurn ?? 3);
+        await flushWorldbookDirty();
         const recent = host.chat.getRecentAssistantMessages(1)[0]?.message || "";
         const cleanRecent = cleanReplyText(recent, 0);
 
@@ -1396,6 +1415,17 @@ export function createNpcLifeEngine(host) {
       }
     })();
     return runningBeforeGen;
+  };
+
+  // --- Chat switch / app ready: reload local state; keep old auto-update only when the toggle is on ---
+  const handleChatSwitch = async () => {
+    reloadForCurrentChat();
+    if (settings.enabled && settings.livingWorld?.updateOnChatSwitch !== false) {
+      await handleBeforeGeneration();
+      return;
+    }
+    await applyPromptInjections();
+    emitChange();
   };
 
   // --- Unified Rollback on Message Delete / Swipe ---
@@ -1431,6 +1461,8 @@ export function createNpcLifeEngine(host) {
     pinEncounterNpc,
     toggleBlockEncounterNpc,
     persistState,
+    markWorldbookDirty,
+    flushWorldbookDirty,
     addNpc,
     updateNpc,
     renameNpc,
@@ -1444,6 +1476,7 @@ export function createNpcLifeEngine(host) {
     getMainInjectionPreview,
     runUpdateTurn,
     handleBeforeGeneration,
+    handleChatSwitch,
     handleRollback,
     async scanClocksNow() {
       const wb = await readRelevantWorldbook(host, settings, "", [], Object.keys(chatState.npcs));

@@ -205,12 +205,26 @@ export async function syncWorldbook(host, chatState, settings) {
     return { ok: false, skipped: true, reason: "未启用酒馆助手，跳过世界书写入" };
   }
 
+  // Remember the book we last wrote, so switching writeTarget can clean the previous one.
+  // Old chats have no such field: fall back to the original "current relevant books" cleanup.
+  let prevBook = null;
+  try {
+    const saved = host.storage?.readChatMeta?.(KEYS.LAST_WRITTEN_BOOK);
+    if (typeof saved === "string" && saved.trim()) prevBook = saved.trim();
+  } catch {}
+
   const target = settings.worldbook?.writeTarget || "chat";
   if (target === "off") {
     const books = await collectAllRelevantBooks(host);
+    if (prevBook && !books.includes(prevBook)) books.push(prevBook);
     for (const b of books) {
-      await host.worldbook.removeEntries(b, isOwnWorldbookEntry);
+      try {
+        await host.worldbook.removeEntries(b, isOwnWorldbookEntry);
+      } catch {}
     }
+    try {
+      host.storage?.writeChatMeta?.(KEYS.LAST_WRITTEN_BOOK, "");
+    } catch {}
     return { ok: true, removed: true };
   }
 
@@ -231,15 +245,21 @@ export async function syncWorldbook(host, chatState, settings) {
 
   // Clean up any stale NPC Life entries from other books when user switched writeTarget
   const allBooks = await collectAllRelevantBooks(host);
+  if (prevBook && prevBook !== bookName && !allBooks.includes(prevBook)) allBooks.push(prevBook);
   for (const b of allBooks) {
     if (b && b !== bookName) {
-      await host.worldbook.removeEntries(b, isOwnWorldbookEntry);
+      try {
+        await host.worldbook.removeEntries(b, isOwnWorldbookEntry);
+      } catch {}
     }
   }
 
   const content = formatWorldbookEntry(chatState, settings);
   if (!content) {
     await host.worldbook.removeEntries(bookName, isOwnWorldbookEntry);
+    try {
+      host.storage?.writeChatMeta?.(KEYS.LAST_WRITTEN_BOOK, bookName);
+    } catch {}
     return { ok: true, empty: true, bookName };
   }
 
@@ -254,6 +274,10 @@ export async function syncWorldbook(host, chatState, settings) {
     recursion: { prevent_incoming: true, prevent_outgoing: true, delay_until: null },
     extra: { npcLifeV4: true }
   });
+
+  try {
+    host.storage?.writeChatMeta?.(KEYS.LAST_WRITTEN_BOOK, bookName);
+  } catch {}
 
   return { ok: true, bookName, chars: content.length };
 }

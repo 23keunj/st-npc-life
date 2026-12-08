@@ -157,16 +157,14 @@ async function boot() {
   if (ev.APP_READY) {
     host.events.on(ev.APP_READY, () => {
       ui.ensureMounted?.();
-      engine.reloadForCurrentChat();
-      engine.handleBeforeGeneration().catch(() => {});
+      engine.handleChatSwitch().catch(() => {});
     });
   }
 
   host.events.on(ev.CHAT_CHANGED, () => {
     lastAutoTriggeredKey = "";
     ui.ensureMounted?.();
-    engine.reloadForCurrentChat();
-    engine.handleBeforeGeneration().catch(() => {});
+    engine.handleChatSwitch().catch(() => {});
   });
 
   globalThis.__npcLifeV4 = {

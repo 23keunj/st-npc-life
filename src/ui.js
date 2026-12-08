@@ -1444,6 +1444,7 @@ export function mountUi(host, engine) {
           <h3 class="nl4-h3">🌍 活世界与命运钟开关</h3>
           <div class="nl4-setting-list" style="margin-top:6px">
             ${renderToggleRow({ title: "启用活世界引擎", desc: "开启防全知知情账本、本地传闻扩散与主动偶遇队列", attrs: 'data-lw="enabled"', checked: lw.enabled })}
+            ${renderToggleRow({ title: "切换聊天/角色后自动后台更新", desc: "开启时切换聊天会自动调用副 API 并重写世界书（旧行为）；关闭后只在真正生成消息前更新", attrs: 'data-lw="updateOnChatSwitch"', checked: lw.updateOnChatSwitch !== false })}
             ${(() => {
               const idx = Math.max(
                 0,
@@ -2323,7 +2324,9 @@ export function mountUi(host, engine) {
         else if (k === "injectMode" && el.value === "full") s.worldbook.customFields = [...WB_PRESETS.full];
         return s;
       });
-      await engine.persistState(null, true).catch(() => {});
+      // Defer the worldbook rewrite; it will be flushed before the next real generation.
+      engine.markWorldbookDirty?.();
+      await engine.persistState(null, false).catch(() => {});
       return;
     }
     if (el.dataset.wbNum) {
@@ -2351,7 +2354,8 @@ export function mountUi(host, engine) {
         s.worldbook.customFields = Array.from(cur);
         return s;
       });
-      await syncWorldbook(host, engine.getChatState(), engine.getSettings()).catch(() => {});
+      // Defer the worldbook rewrite; it will be flushed before the next real generation.
+      engine.markWorldbookDirty?.();
       return;
     }
     if (el.dataset.cost) {

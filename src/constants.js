@@ -10,7 +10,8 @@ export const KEYS = {
   PROMPT_INJECT_ID: "npc_life_v4_world",
   STAGE_INJECT_ID: "npc_life_v4_stage",
   WORLDBOOK_ENTRY_NAME: "【NPC Life】NPC幕后生活",
-  WORLDBOOK_MARKER: "<!-- NPCLIFE_V4_WB -->"
+  WORLDBOOK_MARKER: "<!-- NPCLIFE_V4_WB -->",
+  LAST_WRITTEN_BOOK: "npclife_v4_last_written_book"
 };
 
 export const MAX_FLOOR_SNAPSHOTS = 10;
@@ -113,6 +114,7 @@ export function createDefaultSettings() {
     // Living world & fate clocks
     livingWorld: {
       enabled: true,
+      updateOnChatSwitch: true, // 切换聊天/角色时沿用旧行为自动后台更新；关闭后仅在真实生成前更新
       worldTrendsEnabled: true,
       secretScriptEnabled: true, // Inject in-scene NPCs' hidden plans as actor subtext (max 3, Show Don't Tell)
       stageInjectEnabled: true, // Dedicated depth=1 stage channel for OOC-subordinate actor subtext & encounters

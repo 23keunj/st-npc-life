@@ -112,6 +112,7 @@ function mergeSettings(raw) {
     livingWorld: {
       ...base.livingWorld,
       ...lwRaw,
+      updateOnChatSwitch: lwRaw.updateOnChatSwitch !== false,
       stageInjectEnabled: lwRaw.stageInjectEnabled !== false,
       stageInjectDepth,
       stageInjectRole,
